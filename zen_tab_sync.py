@@ -225,12 +225,22 @@ def _unmounted_ancestor(path: Path):
     if platform.system() == "Windows":
         return None
     parts = path.parts
-    for prefix_len in (2, 3):
-        if len(parts) >= prefix_len and parts[1] in ("mnt", "media", "run"):
-            candidate = Path(*parts[:prefix_len])
-            if candidate.exists() and not os.path.ismount(candidate):
-                return candidate
-    return None
+    if len(parts) < 3 or parts[1] not in ("mnt", "media", "run"):
+        return None
+    # Walk up through existing ancestors. If any of them is an actual
+    # mount point, the drive is mounted and we're fine — this must check
+    # every existing ancestor (not just a fixed prefix depth), since real
+    # mount points land at varying depths: /mnt/<drive>, /media/<drive>,
+    # /media/<user>/<drive>, /run/media/<user>/<drive>.
+    p = path
+    last_existing = None
+    while len(p.parts) > 2:  # stop above e.g. '/mnt' — never itself a drive
+        if p.exists():
+            last_existing = last_existing or p
+            if os.path.ismount(p):
+                return None
+        p = p.parent
+    return last_existing
 
 
 def ensure_sync_dir(sync_dir: Path):
