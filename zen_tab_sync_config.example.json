@@ -1,0 +1,10 @@
+{
+  "Linux": {
+    "profile_dir": "",
+    "sync_dir": ""
+  },
+  "Windows": {
+    "profile_dir": "",
+    "sync_dir": ""
+  }
+}
