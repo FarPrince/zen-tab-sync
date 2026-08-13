@@ -1,5 +1,5 @@
 Name:           zen-tab-sync
-Version:        1.0.0
+Version:        1.0.1
 Release:        1%{?dist}
 Summary:        Sync Zen browser tabs and workspaces between Fedora and Windows
 
@@ -38,6 +38,14 @@ for size in 16 24 32 48 64 128 256 512; do
     %{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps/zen-tab-sync.png
 done
 
+# Also alongside the script itself, so the app's own window/taskbar icon
+# (loaded at runtime relative to its install dir) resolves the same way it
+# does when run portably from the shared drive.
+for size in 16 32 48 64 128 256; do
+  install -Dm644 assets/icons/zen-tab-sync-${size}.png \
+    %{buildroot}%{_datadir}/zen-tab-sync/assets/icons/zen-tab-sync-${size}.png
+done
+
 mkdir -p %{buildroot}%{_bindir}
 cat > %{buildroot}%{_bindir}/zen-tab-sync <<'EOF'
 #!/bin/sh
@@ -62,5 +70,9 @@ chmod 755 %{buildroot}%{_bindir}/zen-tab-sync
 /usr/bin/update-desktop-database %{_datadir}/applications &>/dev/null || :
 
 %changelog
+* Thu Aug 13 2026 FarPrince <128195764+FarPrince@users.noreply.github.com> - 1.0.1-1
+- Fix window/taskbar icon not matching the app icon (Tk never set iconphoto
+  or a distinct WM_CLASS, so the window manager fell back to a generic icon).
+
 * Thu Aug 13 2026 FarPrince <128195764+FarPrince@users.noreply.github.com> - 1.0.0-1
 - Initial release: GUI + CLI sync of Zen tab/workspace state via a shared drive.

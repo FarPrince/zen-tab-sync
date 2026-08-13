@@ -48,6 +48,19 @@ drive on whichever OS is currently booted, so a single config file has to
 hold non-conflicting overrides for both OSes at once. See
 `get_os_config`/`save_os_config`.
 
+Note this single-file guarantee holds *within one install method*, not
+across them: the packaged installs (the RPM, the Windows exe) resolve
+`CONFIG_PATH` to a per-user config directory instead of beside the
+program, because their own directory either isn't user-writable
+(`/usr/share/...` for the RPM) or isn't durable (PyInstaller onefile's
+ephemeral temp extraction dir for the exe — see `SCRIPT_DIR`'s
+frozen-detection above `_config_path`). If you run both the portable
+script from the shared drive *and* an installed copy on the same OS,
+they read/write two different config files. This is an accepted
+consequence of supporting installed builds, not a bug to "fix" by
+unifying them — there's no durable, writable location a packaged build
+can assume without knowing where the user put the shared drive.
+
 **The sync folder defaults to `SCRIPT_DIR / "sync"`, not a fixed drive
 path.** This is intentional: if the script itself lives on the shared
 drive, the data folder naturally travels with it with zero configuration.

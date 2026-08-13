@@ -7,3 +7,4 @@ Icon=zen-tab-sync
 Terminal=false
 Categories=Utility;
 StartupNotify=true
+StartupWMClass=zen-tab-sync

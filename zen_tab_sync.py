@@ -27,7 +27,26 @@ import time
 from collections import Counter
 from pathlib import Path
 
-SCRIPT_DIR = Path(__file__).resolve().parent
+# Where the running program itself lives, for the portable
+# config/sync-folder-beside-the-program convention. For a normal script
+# this is just the script's own directory. For a PyInstaller onefile exe,
+# __file__ resolves inside a fresh, ephemeral per-launch temp extraction
+# dir instead of the actual .exe's location (that temp dir is always
+# writable and gets deleted on exit, which used to make Settings appear to
+# save successfully and then silently vanish on the next launch) —
+# sys.executable is the correct way to find the exe's real, durable path.
+SCRIPT_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
+
+
+def _resource_dir() -> Path:
+    """Where bundled read-only assets (icons) live. Safe to use PyInstaller's
+    onefile extraction dir here — unlike CONFIG_PATH below, icons are only
+    ever read, never written, so it doesn't matter that the dir is temporary."""
+    return Path(getattr(sys, "_MEIPASS", None) or SCRIPT_DIR)
 
 
 def _config_path() -> Path:
@@ -49,7 +68,8 @@ def _config_path() -> Path:
         base = Path(os.environ.get("APPDATA", Path.home())) / "ZenTabSync"
     else:
         base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "zen-tab-sync"
-    base.mkdir(parents=True, exist_ok=True)
+    # Don't create it here — this runs for read-only invocations too
+    # (e.g. --cli status); only save_os_config actually needs it to exist.
     return base / "zen_tab_sync_config.json"
 
 
@@ -167,6 +187,7 @@ def save_os_config(patch: dict) -> dict:
     for k in list(section.keys()):
         if not section[k]:
             del section[k]
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     CONFIG_PATH.write_text(json.dumps(config, indent=2))
     return config
 
@@ -311,6 +332,19 @@ def atomic_copy(src: Path, dst: Path):
         raise
 
 
+def atomic_write_text(dst: Path, text: str):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 # ---------------------------------------------------------------------------
 # Core operations (return dicts / raise RuntimeError — safe for both the
 # CLI and the GUI to call)
@@ -348,8 +382,8 @@ def do_export(config: dict) -> dict:
         "missing": missing,
     }
     manifest_json = json.dumps(manifest, indent=2)
-    (latest_dir / "manifest.json").write_text(manifest_json)
-    (history_dir / "manifest.json").write_text(manifest_json)
+    atomic_write_text(latest_dir / "manifest.json", manifest_json)
+    atomic_write_text(history_dir / "manifest.json", manifest_json)
     return {"copied": copied, "missing": missing, "manifest": manifest}
 
 
@@ -365,11 +399,15 @@ def do_import(config: dict) -> dict:
     manifest_path = latest_dir / "manifest.json"
     if not manifest_path.exists():
         raise RuntimeError(f"No export found at {latest_dir}. Run Export on the other OS first.")
-    manifest = json.loads(manifest_path.read_text())
+    try:
+        manifest = json.loads(manifest_path.read_text())
+        manifest_files = manifest["files"]
+    except (json.JSONDecodeError, OSError, KeyError) as e:
+        raise RuntimeError(f"Manifest at {manifest_path} is corrupt or invalid: {e}")
 
     backup_dir = profile_dir / "zen_tab_sync_backups" / time.strftime("%Y%m%d-%H%M%S")
     restored = []
-    for rel in manifest["files"]:
+    for rel in manifest_files:
         src = latest_dir / rel
         if not src.exists():
             continue
@@ -678,12 +716,11 @@ def launch_gui():
         def __init__(self, root):
             self.root = root
             self.config = load_config()
-            self.dark = False
+            self.dark = bool(get_os_config(self.config).get("dark_mode", False))
             self.state = None
             self._snackbar_job = None
             self._build_ui()
-            self.refresh()
-            self._poll()
+            self._poll()  # refreshes immediately, then every 4s
 
         # -- theming: single source of truth, used for both the initial
         # build and every later toggle, so there's no path where a widget
@@ -691,8 +728,15 @@ def launch_gui():
         def theme(self):
             return DARK if self.dark else LIGHT
 
+        @staticmethod
+        def _select_all_entry(event):
+            event.widget.select_range(0, "end")
+            event.widget.icursor("end")
+            return "break"  # suppress Tk's default Ctrl+A (move-to-start)
+
         def toggle_theme(self):
             self.dark = not self.dark
+            self.config = save_os_config({"dark_mode": self.dark})
             self._apply_theme()
 
         def _apply_theme(self):
@@ -710,12 +754,12 @@ def launch_gui():
             # currently-shown success/error message's color mid-display
             if not self.snackbar_lbl.cget("text"):
                 self.snackbar_lbl.configure(bg=t["surface"], fg=t["on_surface"])
-            self.theme_pill.set(t["surface_container_high"], t["on_surface"], t["surface"],
-                                 "", "Dark mode" if not self.dark else "Light mode", "")
             for entry in (self.profile_entry, self.sync_entry):
                 entry.configure(bg=t["surface"], fg=t["on_surface"],
                                  insertbackground=t["on_surface"],
                                  highlightbackground=t["outline"], highlightcolor=t["primary"])
+            # theme_pill is (re)drawn by _render below — toggle_theme is the
+            # only caller, and by then self.state is always already set.
             if self.state:
                 self._render(self.state)
 
@@ -824,6 +868,9 @@ def launch_gui():
                                   bg=t["surface"], fg=t["on_surface"], insertbackground=t["on_surface"],
                                   highlightbackground=t["outline"], highlightcolor=t["primary"])
                 entry.pack(fill="x", padx=4, ipady=7)
+                # Tk's default Ctrl+A is Emacs-style "move to line start", not
+                # select-all — rebind to the conventional meaning.
+                entry.bind("<Control-a>", self._select_all_entry)
                 hint = tk.Label(parent, text=hint_text, bg=t["surface_container_low"],
                                  fg=t["on_surface_variant"], font=("", 9), anchor="w",
                                  justify="left", wraplength=640)
@@ -978,8 +1025,20 @@ def launch_gui():
             self.snackbar("Settings saved.")
             self.refresh()
 
-    root = tk.Tk()
+    root = tk.Tk(className="zen-tab-sync")
     root.title("Zen Tab Sync")
+    icon_dir = _resource_dir() / "assets" / "icons"
+    icon_images = []
+    for size in (16, 32, 48, 64, 128, 256):
+        icon_path = icon_dir / f"zen-tab-sync-{size}.png"
+        if icon_path.exists():
+            try:
+                icon_images.append(tk.PhotoImage(file=str(icon_path)))
+            except tk.TclError:
+                pass
+    if icon_images:
+        root.iconphoto(True, *icon_images)
+        root._icon_images = icon_images  # keep references alive (Tk needs the objects to persist)
     root.geometry("760x860")
     root.minsize(600, 480)
     root.app = App(root)
