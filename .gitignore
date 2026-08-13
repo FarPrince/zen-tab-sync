@@ -3,3 +3,4 @@ __pycache__/
 zen_tab_sync_config.json
 sync/
 zen_tab_sync_backups/
+dist/

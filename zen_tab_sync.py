@@ -28,7 +28,32 @@ from collections import Counter
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = SCRIPT_DIR / "zen_tab_sync_config.json"
+
+
+def _config_path() -> Path:
+    """Config normally lives next to the script (portable: travels with it
+    on the shared drive). When installed to a read-only system location
+    (e.g. an RPM's /usr/share), fall back to a per-user config dir instead
+    of failing to save settings."""
+    beside_script = SCRIPT_DIR / "zen_tab_sync_config.json"
+    if beside_script.exists():
+        return beside_script
+    try:
+        probe = SCRIPT_DIR / f".zen_tab_sync_write_test_{os.getpid()}"
+        probe.touch()
+        probe.unlink()
+        return beside_script
+    except OSError:
+        pass
+    if platform.system() == "Windows":
+        base = Path(os.environ.get("APPDATA", Path.home())) / "ZenTabSync"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "zen-tab-sync"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "zen_tab_sync_config.json"
+
+
+CONFIG_PATH = _config_path()
 
 # Relative to the Zen profile directory.
 SYNC_FILES = [

@@ -1,0 +1,66 @@
+Name:           zen-tab-sync
+Version:        1.0.0
+Release:        1%{?dist}
+Summary:        Sync Zen browser tabs and workspaces between Fedora and Windows
+
+License:        MIT
+URL:            https://github.com/FarPrince/zen-tab-sync
+Source0:        %{name}-%{version}.tar.gz
+BuildArch:      noarch
+
+Requires:       python3
+Requires:       python3-tkinter
+
+%description
+Zen Tab Sync copies Zen browser's tab/workspace session-state files
+byte-for-byte between a Fedora and a Windows install (dual-boot, same
+machine) via a shared drive, so pinned tabs, nested folders, and
+workspace structure survive exactly instead of being flattened into a
+plain URL list. Includes a native Tkinter GUI and a --cli mode for
+scripted use.
+
+%prep
+%setup -q
+
+%build
+# Nothing to build — pure Python, stdlib only.
+
+%install
+rm -rf %{buildroot}
+install -Dm755 zen_tab_sync.py %{buildroot}%{_datadir}/zen-tab-sync/zen_tab_sync.py
+install -Dm644 zen_tab_sync_config.example.json %{buildroot}%{_datadir}/zen-tab-sync/zen_tab_sync_config.example.json
+install -Dm644 README.md %{buildroot}%{_datadir}/zen-tab-sync/README.md
+
+install -Dm644 packaging/linux/zen-tab-sync.desktop %{buildroot}%{_datadir}/applications/zen-tab-sync.desktop
+
+for size in 16 24 32 48 64 128 256 512; do
+  install -Dm644 assets/icons/zen-tab-sync-${size}.png \
+    %{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps/zen-tab-sync.png
+done
+
+mkdir -p %{buildroot}%{_bindir}
+cat > %{buildroot}%{_bindir}/zen-tab-sync <<'EOF'
+#!/bin/sh
+exec /usr/bin/python3 /usr/share/zen-tab-sync/zen_tab_sync.py "$@"
+EOF
+chmod 755 %{buildroot}%{_bindir}/zen-tab-sync
+
+%files
+%{_bindir}/zen-tab-sync
+%{_datadir}/zen-tab-sync/
+%{_datadir}/applications/zen-tab-sync.desktop
+%{_datadir}/icons/hicolor/*/apps/zen-tab-sync.png
+
+%post
+/bin/touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
+/usr/bin/gtk-update-icon-cache %{_datadir}/icons/hicolor &>/dev/null || :
+/usr/bin/update-desktop-database %{_datadir}/applications &>/dev/null || :
+
+%postun
+/bin/touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
+/usr/bin/gtk-update-icon-cache %{_datadir}/icons/hicolor &>/dev/null || :
+/usr/bin/update-desktop-database %{_datadir}/applications &>/dev/null || :
+
+%changelog
+* Thu Aug 13 2026 FarPrince <128195764+FarPrince@users.noreply.github.com> - 1.0.0-1
+- Initial release: GUI + CLI sync of Zen tab/workspace state via a shared drive.

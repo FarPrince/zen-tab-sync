@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Zen Tab Sync
+Comment=Sync Zen browser tabs and workspaces between Fedora and Windows
+Exec=zen-tab-sync
+Icon=zen-tab-sync
+Terminal=false
+Categories=Utility;
+StartupNotify=true
