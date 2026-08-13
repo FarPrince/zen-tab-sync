@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <clipPath id="squircle"><rect x="0" y="0" width="512" height="512" rx="112"/></clipPath>
+  </defs>
+  <g clip-path="url(#squircle)">
+    <rect x="0" y="0" width="512" height="512" fill="#1c1a18"/>
+    <circle cx="256" cy="256" r="199" fill="none" stroke="#ede8dc" stroke-width="34"/>
+    <path d="M 133.65 198.95 A 135 135 0 0 1 356.38 151.82" fill="none" stroke="#ede8dc" stroke-width="34" stroke-linecap="butt"/>
+    <circle cx="356.38" cy="151.82" r="17" fill="#ede8dc"/>
+    <polygon points="378.35 198.95 331.91 163.23 380.85 140.41" fill="#ede8dc"/>
+    <path d="M 378.35 313.05 A 135 135 0 0 1 155.62 360.18" fill="none" stroke="#ede8dc" stroke-width="34" stroke-linecap="butt"/>
+    <circle cx="155.62" cy="360.18" r="17" fill="#ede8dc"/>
+    <polygon points="133.65 313.05 180.09 348.77 131.15 371.59" fill="#ede8dc"/>
+    <circle cx="256" cy="256" r="88" fill="#ede8dc"/>
+  </g>
+</svg>
