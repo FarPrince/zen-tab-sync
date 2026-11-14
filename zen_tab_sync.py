@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Zen Tab Sync — sync Zen browser tab/workspace state between OSes via a
-shared drive, with a native Material 3 Expressive-styled desktop GUI.
+shared drive, with a Material 3 Expressive desktop GUI (PySide6 + Qt Quick).
 
 Copies Zen's own session-state files (not a reconstructed URL list) so
 pinned tabs, nested folders, and workspaces survive exactly.
 
-Run with no arguments to launch the native GUI window (Tkinter — no
-browser involved, so it never reopens Zen). Run with --cli export|import
-|status for headless/scripted use.
+Run with no arguments to launch the GUI window (Qt Quick, in
+zen_tab_sync_qt.py and qml/; no browser involved, so it never reopens Zen).
+Run with --cli export|import|status for headless/scripted use: the CLI
+needs only the standard library.
 
 Portable: this file can be run in place from the shared Data drive on
 whichever OS you're booted into — see README.md.
@@ -15,9 +16,11 @@ whichever OS you're booted into — see README.md.
 
 import argparse
 import configparser
+import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -35,18 +38,26 @@ from pathlib import Path
 # writable and gets deleted on exit, which used to make Settings appear to
 # save successfully and then silently vanish on the next launch) —
 # sys.executable is the correct way to find the exe's real, durable path.
+#
+# ZEN_TAB_SYNC_HOME overrides it: the Windows launcher exe (see
+# packaging/windows) runs this script from its own app folder and sets it
+# to the exe's folder, so config and sync/ stay beside the exe as in 1.x.
 SCRIPT_DIR = (
-    Path(sys.executable).resolve().parent
+    Path(os.environ["ZEN_TAB_SYNC_HOME"]).resolve()
+    if os.environ.get("ZEN_TAB_SYNC_HOME")
+    else Path(sys.executable).resolve().parent
     if getattr(sys, "frozen", False)
     else Path(__file__).resolve().parent
 )
 
+APP_VERSION = "2.0.0"
+
 
 def _resource_dir() -> Path:
-    """Where bundled read-only assets (icons) live. Safe to use PyInstaller's
+    """Where bundled read-only assets (icons, qml/) live. Safe to use PyInstaller's
     onefile extraction dir here — unlike CONFIG_PATH below, icons are only
     ever read, never written, so it doesn't matter that the dir is temporary."""
-    return Path(getattr(sys, "_MEIPASS", None) or SCRIPT_DIR)
+    return Path(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent)
 
 
 def _config_path() -> Path:
@@ -136,24 +147,36 @@ def read_mozlz4(path: Path):
 
 
 def read_summary(export_dir: Path):
-    sessions_path = export_dir / "zen-sessions.jsonlz4"
+    """Tab counts from a folder's zen-sessions.jsonlz4 (a profile, an export
+    or a backup), or None. [workspaces] is (name, tabs) by size, as 1.x
+    printed it; [spaces] is every workspace in Zen's own order, with its
+    icon (an emoji, a chrome://…/name.svg, or None) and tab count."""
+    sessions_path = Path(export_dir) / "zen-sessions.jsonlz4"
     if not sessions_path.exists():
         return None
     try:
         data = read_mozlz4(sessions_path)
     except Exception:
         return None
-    spaces = {s["uuid"]: s.get("name", "?") for s in data.get("spaces", [])}
+    spaces = {s["uuid"]: s.get("name", "?") for s in data.get("spaces", []) if "uuid" in s}
     counts = Counter()
     pinned = 0
     for t in data.get("tabs", []):
         counts[spaces.get(t.get("zenWorkspace"), "(unknown workspace)")] += 1
         if t.get("pinned"):
             pinned += 1
+    ordered = []
+    for s in data.get("spaces", []):
+        name = s.get("name", "?")
+        if name not in (o["name"] for o in ordered):
+            ordered.append({"name": name, "icon": s.get("icon"), "tabs": counts.get(name, 0)})
+    if counts.get("(unknown workspace)"):
+        ordered.append({"name": "(unknown workspace)", "icon": None, "tabs": counts["(unknown workspace)"]})
     return {
         "total": sum(counts.values()),
         "pinned": pinned,
         "workspaces": counts.most_common(),
+        "spaces": ordered,
     }
 
 
@@ -184,8 +207,12 @@ def save_os_config(patch: dict) -> dict:
     config = load_config()
     section = config.setdefault(os_key(), {})
     section.update(patch)
+    if patch.get("theme") in ("light", "dark"):
+        section["dark_mode"] = patch["theme"] == "dark"  # what 1.x reads
+    # An empty path means "use the default": drop it. False and 0 are real
+    # values (unlike in 1.x, which only stored paths and dark_mode).
     for k in list(section.keys()):
-        if not section[k]:
+        if section[k] is None or section[k] == "":
             del section[k]
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     CONFIG_PATH.write_text(json.dumps(config, indent=2))
@@ -345,22 +372,185 @@ def atomic_write_text(dst: Path, text: str):
         raise
 
 
+
+
+# ---------------------------------------------------------------------------
+# Small helpers shared by the core, the CLI and the GUI
+# ---------------------------------------------------------------------------
+
+STAMP_FORMAT = "%Y%m%d-%H%M%S"
+# history/<stamp>-<host>-<OS> and zen_tab_sync_backups/<stamp>[-n]: only
+# folders named like this are ever listed, restored from or pruned.
+_STAMPED_DIR = re.compile(r"^\d{8}-\d{6}(?:-|$)")
+
+DEFAULT_SETTINGS = {
+    "keep_history": True,
+    "history_keep": 20,
+    "open_zen_after_import": False,
+    "theme": "system",       # system | light | dark
+    "accent": "violet",      # desktop | violet | teal | amber | rose
+}
+
+
+def get_setting(config: dict, key: str):
+    osec = get_os_config(config)
+    if key == "theme" and "theme" not in osec and "dark_mode" in osec:
+        # 1.x saved a dark/light toggle; carry it over until the user picks a theme.
+        return "dark" if osec["dark_mode"] else "light"
+    value = osec.get(key)
+    return DEFAULT_SETTINGS[key] if value is None or value == "" else value
+
+
+def parse_stamp(stamp: str):
+    """Seconds since the epoch for a "YYYYmmdd-HHMMSS" stamp (local time of
+    the PC that wrote it), or None."""
+    try:
+        return time.mktime(time.strptime(stamp[:15], STAMP_FORMAT))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def human_when(epoch, now=None) -> str:
+    """"today, 14:12", "yesterday, 22:40", "Sunday, Nov 8" or "Nov 8, 2025"."""
+    if epoch is None:
+        return ""
+    now = time.time() if now is None else now
+    t = time.localtime(epoch)
+    today = time.localtime(now)
+    day = (time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1)),
+           time.mktime((today.tm_year, today.tm_mon, today.tm_mday, 0, 0, 0, 0, 0, -1)))
+    days_ago = round((day[1] - day[0]) / 86400)
+    hm = time.strftime("%H:%M", t)
+    if days_ago == 0:
+        return f"today, {hm}"
+    if days_ago == 1:
+        return f"yesterday, {hm}"
+    if 1 < days_ago < 7:
+        return time.strftime("%A, %b ", t) + str(t.tm_mday) + f", {hm}"
+    if t.tm_year == today.tm_year:
+        return time.strftime("%b ", t) + str(t.tm_mday) + f", {hm}"
+    return time.strftime("%b ", t) + str(t.tm_mday) + time.strftime(", %Y", t)
+
+
+def os_label(os_name: str = None) -> str:
+    """"Fedora" rather than "Linux" where the distro is known."""
+    os_name = os_name or platform.system()
+    if os_name == "Linux" and os_name == platform.system():
+        try:
+            for line in Path("/etc/os-release").read_text().splitlines():
+                if line.startswith("NAME="):
+                    name = line.split("=", 1)[1].strip().strip('"')
+                    return name.removesuffix(" Linux") or "Linux"
+        except OSError:
+            pass
+    return {"Darwin": "macOS"}.get(os_name, os_name)
+
+
+def _file_digest(path: Path):
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def mount_point(path: Path):
+    """The mount point a folder lives on ("/mnt/Data", "D:\\"), or None when
+    that is just the root filesystem."""
+    if platform.system() == "Windows":
+        return path.anchor or None
+    if len(path.parts) < 3 or path.parts[1] not in ("mnt", "media", "run"):
+        return None
+    p = path
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    while p != p.parent:
+        if os.path.ismount(p):
+            return str(p)
+        p = p.parent
+    return None
+
+
+def find_zen_executable():
+    """A command that starts Zen, or None."""
+    if platform.system() == "Windows":
+        roots = [os.environ.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
+        for root in filter(None, roots):
+            for rel in ("Zen Browser\\zen.exe", "Zen\\zen.exe", "Programs\\Zen Browser\\zen.exe"):
+                exe = Path(root) / rel
+                if exe.exists():
+                    return [str(exe)]
+        found = shutil.which("zen")
+        return [found] if found else None
+    for name in ("zen", "zen-browser", "zen-bin"):
+        found = shutil.which(name)
+        if found:
+            return [found]
+    flatpak = shutil.which("flatpak")
+    if flatpak:
+        for app in ("app.zen_browser.zen", "io.github.zen_browser.zen"):
+            if subprocess.run([flatpak, "info", app], capture_output=True, check=False).returncode == 0:
+                return [flatpak, "run", app]
+    return None
+
+
+def open_zen():
+    cmd = find_zen_executable()
+    if not cmd:
+        raise RuntimeError("Couldn't find Zen to start it. Open it from your app menu.")
+    kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if platform.system() == "Windows":
+        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Core operations (return dicts / raise RuntimeError — safe for both the
 # CLI and the GUI to call)
 # ---------------------------------------------------------------------------
 
-def do_export(config: dict) -> dict:
+def _refuse_if_zen_running():
     if is_zen_running():
         raise RuntimeError("Zen appears to be running. Quit Zen fully, then try again.")
+
+
+def prune_history(sync_dir: Path, keep: int) -> list:
+    """Delete all but the newest [keep] exports in sync/history. Only folders
+    that look like exports (stamped name and a manifest.json) are touched."""
+    history = sync_dir / "history"
+    if keep <= 0 or not history.is_dir():
+        return []
+    exports = sorted(
+        (d for d in history.iterdir()
+         if d.is_dir() and _STAMPED_DIR.match(d.name) and (d / "manifest.json").exists()),
+        key=lambda d: d.name, reverse=True,
+    )
+    removed = []
+    for d in exports[keep:]:
+        try:
+            shutil.rmtree(d)
+            removed.append(d.name)
+        except OSError:
+            pass  # a locked or read-only folder stays; the next export tries again
+    return removed
+
+
+def do_export(config: dict) -> dict:
+    _refuse_if_zen_running()
 
     profile_dir = find_profile_dir(config)
     sync_dir = find_sync_dir(config)
     ensure_sync_dir(sync_dir)
 
     latest_dir = sync_dir / "latest"
-    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    timestamp = time.strftime(STAMP_FORMAT)
     host_tag = f"{platform.node()}-{platform.system()}"
+    keep_history = bool(get_setting(config, "keep_history"))
     history_dir = sync_dir / "history" / f"{timestamp}-{host_tag}"
 
     copied, missing = [], []
@@ -370,9 +560,12 @@ def do_export(config: dict) -> dict:
             missing.append(rel)
             continue
         atomic_copy(src, latest_dir / rel)
-        atomic_copy(src, history_dir / rel)
+        if keep_history:
+            atomic_copy(src, history_dir / rel)
         copied.append(rel)
 
+    # Keys up to "missing" are the 1.x manifest, which 1.x reads; the rest
+    # are extras it ignores.
     manifest = {
         "exported_at": timestamp,
         "host": platform.node(),
@@ -380,48 +573,192 @@ def do_export(config: dict) -> dict:
         "profile_dir": str(profile_dir),
         "files": copied,
         "missing": missing,
+        "app_version": APP_VERSION,
+        "exported_epoch": time.time(),
+        "os_label": os_label(),
+        "summary": read_summary(latest_dir),
     }
     manifest_json = json.dumps(manifest, indent=2)
     atomic_write_text(latest_dir / "manifest.json", manifest_json)
-    atomic_write_text(history_dir / "manifest.json", manifest_json)
-    return {"copied": copied, "missing": missing, "manifest": manifest}
+    pruned = []
+    if keep_history:
+        atomic_write_text(history_dir / "manifest.json", manifest_json)
+        pruned = prune_history(sync_dir, int(get_setting(config, "history_keep")))
+    return {"copied": copied, "missing": missing, "manifest": manifest, "pruned": pruned}
 
 
-def do_import(config: dict) -> dict:
-    if is_zen_running():
-        raise RuntimeError("Zen appears to be running. Quit Zen fully, then try again.")
+def _new_backup_dir(profile_dir: Path) -> Path:
+    base = profile_dir / "zen_tab_sync_backups" / time.strftime(STAMP_FORMAT)
+    d, n = base, 1
+    while d.exists():
+        d = base.with_name(f"{base.name}-{n}")
+        n += 1
+    return d
 
+
+def _restore_into_profile(config: dict, src_dir: Path, files: list, reason: str, source: dict,
+                          remove: list = ()) -> dict:
+    """Copy [files] from [src_dir] over the Zen profile, after backing up
+    what's there now. [remove] lists profile files to delete (backed up too),
+    so undoing an import also takes away files the import had added."""
+    _refuse_if_zen_running()
     profile_dir = find_profile_dir(config)
-    sync_dir = find_sync_dir(config)
-    ensure_sync_dir(sync_dir)
+    backup_dir = _new_backup_dir(profile_dir)
+    summary_before = read_summary(profile_dir)
 
-    latest_dir = sync_dir / "latest"
-    manifest_path = latest_dir / "manifest.json"
-    if not manifest_path.exists():
-        raise RuntimeError(f"No export found at {latest_dir}. Run Export on the other OS first.")
-    try:
-        manifest = json.loads(manifest_path.read_text())
-        manifest_files = manifest["files"]
-    except (json.JSONDecodeError, OSError, KeyError) as e:
-        raise RuntimeError(f"Manifest at {manifest_path} is corrupt or invalid: {e}")
-
-    backup_dir = profile_dir / "zen_tab_sync_backups" / time.strftime("%Y%m%d-%H%M%S")
-    restored = []
-    for rel in manifest_files:
-        src = latest_dir / rel
+    restored, backed_up, absent_before = [], [], []
+    for rel in files:
+        src = src_dir / rel
         if not src.exists():
             continue
         dst = profile_dir / rel
         if dst.exists():
             atomic_copy(dst, backup_dir / rel)
+            backed_up.append(rel)
+        else:
+            absent_before.append(rel)
         atomic_copy(src, dst)
         restored.append(rel)
-    return {"restored": restored, "backup_dir": str(backup_dir), "manifest": manifest}
+    removed = []
+    for rel in remove:
+        dst = profile_dir / rel
+        if rel in restored or not dst.exists():
+            continue
+        atomic_copy(dst, backup_dir / rel)
+        backed_up.append(rel)
+        dst.unlink()
+        removed.append(rel)
+
+    info = {
+        "created_at": backup_dir.name[:15],
+        "created_epoch": time.time(),
+        "reason": reason,
+        "source": source,
+        "files": backed_up,
+        "absent_before": absent_before,
+        "summary": summary_before,
+        "app_version": APP_VERSION,
+    }
+    if backed_up or absent_before:
+        atomic_write_text(backup_dir / "backup.json", json.dumps(info, indent=2))
+    return {"restored": restored, "removed": removed, "backup_dir": str(backup_dir)}
+
+
+def _read_manifest(folder: Path) -> dict:
+    manifest_path = folder / "manifest.json"
+    if not manifest_path.exists():
+        raise RuntimeError(f"No export found at {folder}. Run Export on the other OS first.")
+    try:
+        manifest = json.loads(manifest_path.read_text())
+        manifest["files"]  # noqa: B018 — validates the one key import relies on
+    except (json.JSONDecodeError, OSError, KeyError, TypeError) as e:
+        raise RuntimeError(f"Manifest at {manifest_path} is corrupt or invalid: {e}")
+    return manifest
+
+
+def do_import(config: dict) -> dict:
+    _refuse_if_zen_running()
+    find_profile_dir(config)
+    sync_dir = find_sync_dir(config)
+    ensure_sync_dir(sync_dir)
+
+    latest_dir = sync_dir / "latest"
+    manifest = _read_manifest(latest_dir)
+    source = {k: manifest.get(k) for k in ("exported_at", "host", "os", "os_label")}
+    result = _restore_into_profile(config, latest_dir, manifest["files"], "import", source)
+    result["manifest"] = manifest
+    return result
+
+
+def restore_export(config: dict, name: str) -> dict:
+    """Put an export from sync/history back into Zen (backing up first)."""
+    sync_dir = find_sync_dir(config)
+    ensure_sync_dir(sync_dir)
+    if not _STAMPED_DIR.match(name) or "/" in name or "\\" in name:
+        raise RuntimeError(f"Not an export: {name}")
+    folder = sync_dir / "history" / name
+    manifest = _read_manifest(folder)
+    source = {k: manifest.get(k) for k in ("exported_at", "host", "os", "os_label")}
+    return _restore_into_profile(config, folder, manifest["files"], "restore-export", source)
+
+
+def restore_backup(config: dict, name: str) -> dict:
+    """Put a backup from zen_tab_sync_backups back into Zen (backing up first)."""
+    profile_dir = find_profile_dir(config)
+    if not _STAMPED_DIR.match(name) or "/" in name or "\\" in name:
+        raise RuntimeError(f"Not a backup: {name}")
+    folder = profile_dir / "zen_tab_sync_backups" / name
+    if not folder.is_dir():
+        raise RuntimeError(f"Backup {name} no longer exists.")
+    info = _read_backup_info(folder)
+    files = [rel for rel in SYNC_FILES if (folder / rel).exists()]
+    return _restore_into_profile(config, folder, files, "restore-backup", {"backup": name},
+                                 remove=info.get("absent_before", []))
+
+
+def _read_backup_info(folder: Path) -> dict:
+    try:
+        info = json.loads((folder / "backup.json").read_text())
+        return info if isinstance(info, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def list_exports(config: dict) -> list:
+    """Exports kept in sync/history, newest first. [summary] is None for
+    1.x exports, whose manifest has none: see summarize_folder."""
+    history = find_sync_dir(config) / "history"
+    out = []
+    if not history.is_dir():
+        return out
+    for d in sorted(history.iterdir(), key=lambda d: d.name, reverse=True):
+        if not (d.is_dir() and _STAMPED_DIR.match(d.name)):
+            continue
+        try:
+            m = json.loads((d / "manifest.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        epoch = m.get("exported_epoch") or parse_stamp(m.get("exported_at") or d.name)
+        out.append({
+            "name": d.name, "path": str(d), "epoch": epoch,
+            "host": m.get("host", "?"), "os": m.get("os", "?"),
+            "os_label": m.get("os_label") or m.get("os", "?"),
+            "summary": m.get("summary"),
+        })
+    return out
+
+
+def list_backups(config: dict) -> list:
+    """Backups in the profile's zen_tab_sync_backups, newest first. 1.x
+    backups have no backup.json, so their reason and summary are unknown."""
+    root = find_profile_dir(config) / "zen_tab_sync_backups"
+    out = []
+    if not root.is_dir():
+        return out
+    for d in sorted(root.iterdir(), key=lambda d: d.name, reverse=True):
+        if not (d.is_dir() and _STAMPED_DIR.match(d.name)):
+            continue
+        info = _read_backup_info(d)
+        out.append({
+            "name": d.name, "path": str(d),
+            "epoch": info.get("created_epoch") or parse_stamp(d.name),
+            "reason": info.get("reason", "import"),
+            "source": info.get("source") or {},
+            "summary": info.get("summary"),
+        })
+    return out
+
+
+def summarize_folder(folder: Path):
+    """read_summary for a history export or backup folder (slow on a big
+    session: run it off the UI thread)."""
+    return read_summary(Path(folder))
 
 
 def get_state(config: dict) -> dict:
-    state = {"os": platform.system(), "zen_running": is_zen_running()}
+    state = {"os": platform.system(), "os_label": os_label(), "zen_running": is_zen_running()}
 
+    profile_dir = None
     try:
         profile_dir = find_profile_dir(config)
         state["profile_dir"] = str(profile_dir)
@@ -432,21 +769,46 @@ def get_state(config: dict) -> dict:
 
     sync_dir = find_sync_dir(config)
     state["sync_dir"] = str(sync_dir)
+    state["unmounted"] = None
     try:
         ensure_sync_dir(sync_dir)
         state["sync_dir_error"] = None
     except RuntimeError as e:
         state["sync_dir_error"] = str(e)
+        unmounted = _unmounted_ancestor(sync_dir)
+        state["unmounted"] = str(unmounted) if unmounted else None
+    state["mount_point"] = mount_point(sync_dir) if not state["sync_dir_error"] else None
 
     manifest = None
     manifest_path = sync_dir / "latest" / "manifest.json"
-    if manifest_path.exists():
+    if not state["sync_dir_error"] and manifest_path.exists():
         try:
             manifest = json.loads(manifest_path.read_text())
         except (json.JSONDecodeError, OSError):
             manifest = None
     state["latest_export"] = manifest
     state["summary"] = read_summary(sync_dir / "latest") if manifest else None
+    state["latest_epoch"] = (manifest.get("exported_epoch") or parse_stamp(manifest.get("exported_at"))) if manifest else None
+
+    # This PC's side: what Zen has now, and when it last wrote it
+    local_sessions = profile_dir / "zen-sessions.jsonlz4" if profile_dir else None
+    state["local_summary"] = read_summary(profile_dir) if profile_dir else None
+    try:
+        state["local_mtime"] = local_sessions.stat().st_mtime if local_sessions else None
+    except OSError:
+        state["local_mtime"] = None
+    state["in_sync"] = bool(
+        manifest and local_sessions
+        and _file_digest(local_sessions) is not None
+        and _file_digest(local_sessions) == _file_digest(sync_dir / "latest" / "zen-sessions.jsonlz4")
+    )
+    from_here = bool(manifest and manifest.get("os") == platform.system() and manifest.get("host") == platform.node())
+    state["latest_from_here"] = from_here
+    state["drive_newer"] = bool(
+        manifest and not from_here and not state["in_sync"]
+        and state["latest_epoch"] and state["local_mtime"]
+        and state["latest_epoch"] > state["local_mtime"]
+    )
 
     osec = get_os_config(config)
     auto_profile = autodetect_profile_dir()
@@ -455,6 +817,7 @@ def get_state(config: dict) -> dict:
         "sync_dir_override": osec.get("sync_dir", ""),
         "profile_dir_default": str(auto_profile) if auto_profile else "",
         "sync_dir_default": str(default_sync_dir()),
+        **{k: get_setting(config, k) for k in DEFAULT_SETTINGS},
     }
     return state
 
@@ -488,6 +851,8 @@ def run_cli(action: str):
             print(f"Exported {len(result['copied'])} file(s) to {find_sync_dir(config) / 'latest'}")
             if result["missing"]:
                 print(f"  (not found, skipped: {', '.join(result['missing'])})")
+            if result["pruned"]:
+                print(f"  (removed {len(result['pruned'])} old export(s) from history)")
         elif action == "import":
             result = do_import(config)
             print(f"Imported {len(result['restored'])} file(s). Backup at {result['backup_dir']}")
@@ -499,550 +864,44 @@ def run_cli(action: str):
 
 
 # ---------------------------------------------------------------------------
-# Native GUI (Tkinter — stdlib only, no browser involved, so it can never
-# reopen Zen the way launching a browser tab would if Zen is the OS default)
+# GUI (PySide6 + Qt Quick, in zen_tab_sync_qt.py and qml/). Imported only
+# when needed, so --cli works without Qt installed.
 # ---------------------------------------------------------------------------
 
-LIGHT = dict(
-    surface="#FFFBFE", on_surface="#1C1B1F",
-    surface_container_low="#F7F2FA", surface_container="#F3EDF7",
-    surface_container_high="#ECE6F0",
-    on_surface_variant="#49454F", outline="#CAC4D0",
-    primary="#6750A4", on_primary="#FFFFFF",
-    primary_container="#EADDFF", on_primary_container="#21005D",
-    tertiary_container="#FFD8E4", on_tertiary_container="#31111D",
-    secondary_container="#E8DEF8", on_secondary_container="#1D192B",
-    success_container="#C8E6C9", on_success_container="#0F2911", success_dot="#2E7D32",
-    error_container="#F9DEDC", on_error_container="#410E0B",
-    error="#B3261E",
-)
-DARK = dict(
-    surface="#141218", on_surface="#E6E1E5",
-    surface_container_low="#1D1B20", surface_container="#211F26",
-    surface_container_high="#2B2930",
-    on_surface_variant="#CAC4D0", outline="#49454F",
-    primary="#D0BCFF", on_primary="#381E72",
-    primary_container="#4F378B", on_primary_container="#EADDFF",
-    tertiary_container="#633B48", on_tertiary_container="#FFD8E4",
-    secondary_container="#4A4458", on_secondary_container="#E8DEF8",
-    success_container="#1B3A1D", on_success_container="#C8E6C9", success_dot="#A5D6A7",
-    error_container="#8C1D18", on_error_container="#F9DEDC",
-    error="#F2B8B5",
-)
+MIN_PYSIDE6 = (6, 9)
+PYSIDE6_PIP = "PySide6-Essentials>=6.9"
 
 
-def _shade(hex_color: str, factor: float) -> str:
-    hex_color = hex_color.lstrip("#")
-    r, g, b = (int(hex_color[i:i + 2], 16) for i in (0, 2, 4))
-    r, g, b = (max(0, min(255, int(c * factor))) for c in (r, g, b))
-    return f"#{r:02x}{g:02x}{b:02x}"
+def pyside6_version():
+    """PySide6's version as a tuple, or None if it's missing or can't load."""
+    try:
+        import PySide6
+        return tuple(int(x) for x in PySide6.__version__.split(".")[:2])
+    except Exception:
+        return None
 
 
-def _rounded_rect(canvas, x1, y1, x2, y2, r, **kwargs):
-    r = max(2, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
-    points = [
-        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-        x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-        x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
-    ]
-    return canvas.create_polygon(points, smooth=True, **kwargs)
+def _missing_qt_message(found) -> str:
+    have = f"PySide6 {found[0]}.{found[1]} is too old" if found else "PySide6 isn't installed"
+    if platform.system() == "Windows":
+        how = f'  py -m pip install --user "{PYSIDE6_PIP}"'
+    elif Path("/etc/fedora-release").exists():
+        how = "  sudo dnf install python3-pyside6"
+    else:
+        how = f'  python3 -m pip install --user "{PYSIDE6_PIP}"'
+    return (f"Zen Tab Sync's window needs PySide6 6.9 or newer, and {have}.\n"
+            f"Install it with:\n{how}\n"
+            "The command line still works without it: zen_tab_sync.py --cli status")
 
 
 def launch_gui():
-    import tkinter as tk
-    from tkinter import font as tkfont
-
-    PAD = 24  # outer margin — M3 Expressive favors generous breathing room
-
-    class Card:
-        """A rounded, clickable canvas 'button'. Self-sizing: it measures its
-        own text after drawing and grows to fit, so it can never clip text
-        regardless of font metrics / display scaling."""
-
-        def __init__(self, parent, min_width, min_height, command=None, pill=False):
-            self.canvas = tk.Canvas(parent, width=min_width, height=min_height,
-                                     highlightthickness=0, bd=0,
-                                     cursor="hand2" if command else "arrow")
-            self.min_width, self.min_height = min_width, min_height
-            self.width, self.height = min_width, min_height
-            self.command = command
-            self.pill = pill  # pill=True -> fully-rounded compact button (e.g. Save)
-            self.base = self.fg = self.bg = "#000000"
-            self.icon = self.title = self.desc = ""
-            self._pressed = False
-            if command:
-                self.canvas.bind("<Enter>", self._on_enter)
-                self.canvas.bind("<Leave>", self._on_leave)
-                self.canvas.bind("<ButtonPress-1>", self._on_press)
-                self.canvas.bind("<ButtonRelease-1>", self._on_release)
-            self.canvas.bind("<Configure>", self._on_configure)
-
-        def grid(self, **kw):
-            self.canvas.grid(**kw)
-
-        def pack(self, **kw):
-            self.canvas.pack(**kw)
-
-        def set(self, base, fg, bg, icon, title, desc):
-            self.base, self.fg, self.bg = base, fg, bg
-            self.icon, self.title, self.desc = icon, title, desc
-            self._draw(self.base)
-
-        def _on_configure(self, event):
-            if not self.pill and event.width > 1:
-                self.width = event.width
-                self._draw(self._current_fill())
-
-        def _current_fill(self):
-            return _shade(self.base, 0.85) if self._pressed else self.base
-
-        def _draw(self, fill):
-            c = self.canvas
-            c.delete("all")
-            c.configure(bg=self.bg)
-
-            if self.pill:
-                title_id = c.create_text(0, 0, text=self.title, anchor="nw",
-                                          font=("", 11, "bold"), fill=self.fg)
-                bbox = c.bbox(title_id)
-                text_w = bbox[2] - bbox[0]
-                text_h = bbox[3] - bbox[1]
-                self.width = max(self.min_width, text_w + 48)
-                self.height = max(self.min_height, text_h + 24)
-                c.configure(width=self.width, height=self.height)
-                c.coords(title_id, self.width / 2, self.height / 2)
-                c.itemconfig(title_id, anchor="center")
-                rect = _rounded_rect(c, 1, 1, self.width - 1, self.height - 1,
-                                      self.height / 2, fill=fill, outline="")
-                c.tag_lower(rect)
-                return
-
-            x = 22
-            y = 20
-            if self.icon:
-                icon_id = c.create_text(x, y, text=self.icon, anchor="nw",
-                                         font=("", 22, "bold"), fill=self.fg)
-                y = c.bbox(icon_id)[3] + 14
-            title_id = c.create_text(x, y, text=self.title, anchor="nw",
-                                      font=("", 15, "bold"), fill=self.fg)
-            y = c.bbox(title_id)[3] + 6
-            bottom = y
-            if self.desc:
-                desc_id = c.create_text(x, y, text=self.desc, anchor="nw",
-                                         font=("", 10), fill=self.fg,
-                                         width=max(self.width - 2 * x, 80))
-                bottom = c.bbox(desc_id)[3]
-            self.height = max(self.min_height, bottom + 18)
-            c.configure(height=self.height)
-            rect = _rounded_rect(c, 1, 1, self.width - 1, self.height - 1, 26,
-                                  fill=fill, outline="")
-            c.tag_lower(rect)
-
-        def _on_enter(self, _e):
-            self._draw(_shade(self.base, 0.94))
-
-        def _on_leave(self, _e):
-            self._pressed = False
-            self._draw(self.base)
-
-        def _on_press(self, _e):
-            self._pressed = True
-            self._draw(_shade(self.base, 0.85))
-
-        def _on_release(self, e):
-            was_pressed = self._pressed
-            self._pressed = False
-            self._draw(self.base)
-            inside = 0 <= e.x <= self.width and 0 <= e.y <= self.height
-            if was_pressed and inside and self.command:
-                self.command()
-
-    class Rounded:
-        """Canvas-backed rounded container holding a real tk.Frame (`.inner`)
-        so ordinary widgets inside get correct Tk-native text wrapping/sizing.
-        Height auto-fits its content; call .sync() after changing children."""
-
-        def __init__(self, parent, radius=20):
-            self.radius = radius
-            # The embedded frame is a plain rectangle — if it reaches all the
-            # way to the canvas edge, its square corners poke out past the
-            # rounded rect drawn behind it. Insetting by the corner radius
-            # keeps the frame's corners inside the curve.
-            self.margin = radius
-            self.canvas = tk.Canvas(parent, highlightthickness=0, bd=0)
-            self.inner = tk.Frame(self.canvas)
-            self._win = self.canvas.create_window(self.margin, self.margin, anchor="nw", window=self.inner)
-            self._fill = "#ffffff"
-            self.canvas.bind("<Configure>", self._on_configure)
-
-        def pack(self, **kw):
-            self.canvas.pack(**kw)
-
-        def _on_configure(self, event):
-            if event.width > 2 * self.margin:
-                self.canvas.itemconfig(self._win, width=event.width - 2 * self.margin)
-                self.sync(width=event.width)
-
-        def sync(self, width=None):
-            self.inner.update_idletasks()
-            h = self.inner.winfo_reqheight() + 2 * self.margin
-            w = width if width else self.canvas.winfo_width()
-            if w <= 1:
-                w = self.inner.winfo_reqwidth() + 2 * self.margin
-            self.canvas.configure(height=h)
-            self.canvas.delete("bg")
-            rect = _rounded_rect(self.canvas, 1, 1, max(w - 1, 3), h - 1,
-                                  self.radius, fill=self._fill, outline="", tags="bg")
-            self.canvas.tag_lower(rect)
-
-        def set_bg(self, outside, fill):
-            self._fill = fill
-            self.canvas.configure(bg=outside)
-            self.inner.configure(bg=fill)
-            self._paint(self.inner, fill)
-            self.sync()
-
-        def _paint(self, widget, color):
-            if isinstance(widget, tk.Entry):
-                return  # entries get their own input-field colors, set separately
-            try:
-                widget.configure(bg=color)
-            except tk.TclError:
-                pass
-            for c in widget.winfo_children():
-                self._paint(c, color)
-
-    class App:
-        def __init__(self, root):
-            self.root = root
-            self.config = load_config()
-            self.dark = bool(get_os_config(self.config).get("dark_mode", False))
-            self.state = None
-            self._snackbar_job = None
-            self._build_ui()
-            self._poll()  # refreshes immediately, then every 4s
-
-        # -- theming: single source of truth, used for both the initial
-        # build and every later toggle, so there's no path where a widget
-        # is left with Tk's own (possibly system-dark) default colors.
-        def theme(self):
-            return DARK if self.dark else LIGHT
-
-        @staticmethod
-        def _select_all_entry(event):
-            event.widget.select_range(0, "end")
-            event.widget.icursor("end")
-            return "break"  # suppress Tk's default Ctrl+A (move-to-start)
-
-        def toggle_theme(self):
-            self.dark = not self.dark
-            self.config = save_os_config({"dark_mode": self.dark})
-            self._apply_theme()
-
-        def _apply_theme(self):
-            t = self.theme()
-            self.root.configure(bg=t["surface"])
-            self.canvas.configure(bg=t["surface"])
-            self.content.configure(bg=t["surface"])
-            self.vbar.configure(bg=t["surface_container"], troughcolor=t["surface"],
-                                 activebackground=t["outline"])
-            for w in self._surface_widgets:
-                w.configure(bg=t["surface"])
-            for lbl, bg_key, fg_key in self._labels:
-                lbl.configure(bg=t[bg_key], fg=t[fg_key])
-            # snackbar: only reset when idle, so we don't stomp an
-            # currently-shown success/error message's color mid-display
-            if not self.snackbar_lbl.cget("text"):
-                self.snackbar_lbl.configure(bg=t["surface"], fg=t["on_surface"])
-            for entry in (self.profile_entry, self.sync_entry):
-                entry.configure(bg=t["surface"], fg=t["on_surface"],
-                                 insertbackground=t["on_surface"],
-                                 highlightbackground=t["outline"], highlightcolor=t["primary"])
-            # theme_pill is (re)drawn by _render below — toggle_theme is the
-            # only caller, and by then self.state is always already set.
-            if self.state:
-                self._render(self.state)
-
-        # -- layout ------------------------------------------------------
-        def _build_ui(self):
-            t = self.theme()
-            self._surface_widgets = []
-            self._labels = []
-
-            self.root.configure(bg=t["surface"])
-
-            # scrollable wrapper — guarantees every control stays reachable
-            # no matter the font/DPI/content height.
-            self.canvas = tk.Canvas(self.root, highlightthickness=0, bd=0, bg=t["surface"])
-            self.vbar = tk.Scrollbar(self.root, orient="vertical", command=self.canvas.yview,
-                                      bg=t["surface_container"], troughcolor=t["surface"],
-                                      activebackground=t["outline"], bd=0,
-                                      highlightthickness=0)
-            vbar = self.vbar
-            self.canvas.configure(yscrollcommand=vbar.set)
-            self.canvas.pack(side="left", fill="both", expand=True)
-            vbar.pack(side="right", fill="y")
-
-            self.content = tk.Frame(self.canvas, bg=t["surface"])
-            self._content_win = self.canvas.create_window((0, 0), anchor="nw", window=self.content)
-            self.content.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
-            self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfig(self._content_win, width=e.width))
-
-            def _wheel(e):
-                delta = e.delta
-                if delta:
-                    self.canvas.yview_scroll(-1 if delta > 0 else 1, "units")
-            self.canvas.bind_all("<MouseWheel>", _wheel)
-            self.canvas.bind_all("<Button-4>", lambda e: self.canvas.yview_scroll(-1, "units"))
-            self.canvas.bind_all("<Button-5>", lambda e: self.canvas.yview_scroll(1, "units"))
-
-            outer = tk.Frame(self.content, bg=t["surface"])
-            outer.pack(fill="both", expand=True, padx=PAD, pady=PAD)
-            self._surface_widgets.append(outer)
-
-            # header
-            header = tk.Frame(outer, bg=t["surface"])
-            header.pack(fill="x")
-            self._surface_widgets.append(header)
-            header_lbl = tk.Label(header, text="🌀 Zen Tab Sync", bg=t["surface"],
-                                   fg=t["on_surface"], font=("", 19, "bold"))
-            header_lbl.pack(side="left")
-            self._labels.append((header_lbl, "surface", "on_surface"))
-
-            self.theme_pill = Card(header, 0, 34, self.toggle_theme, pill=True)
-            self.theme_pill.pack(side="right")
-
-            # status chip
-            self.chip = Card(outer, 100, 38, command=None, pill=True)
-            self.chip.pack(anchor="w", pady=(20, 18))
-
-            # action cards
-            cards = tk.Frame(outer, bg=t["surface"])
-            cards.pack(fill="x")
-            self._surface_widgets.append(cards)
-            cards.columnconfigure(0, weight=1, uniform="cards")
-            cards.columnconfigure(1, weight=1, uniform="cards")
-            self.export_card = Card(cards, 100, 130, self.on_export)
-            self.export_card.grid(row=0, column=0, padx=(0, 9), sticky="ew")
-            self.import_card = Card(cards, 100, 130, self.on_import)
-            self.import_card.grid(row=0, column=1, padx=(9, 0), sticky="ew")
-
-            # summary card
-            self.summary = Rounded(outer, radius=20)
-            self.summary.pack(fill="x", pady=(20, 0))
-
-            # sync settings card — always visible and always editable, no
-            # hidden panel to discover.
-            self.settings = Rounded(outer, radius=20)
-            self.settings.pack(fill="x", pady=(16, 0))
-            self._build_settings(self.settings.inner)
-
-            # snackbar
-            self.snackbar_lbl = tk.Label(outer, text="", bg=t["surface"], fg=t["on_surface"],
-                                          font=("", 10, "bold"), anchor="w", justify="left",
-                                          wraplength=640, padx=14, pady=10)
-            self.snackbar_lbl.pack(fill="x", pady=(16, 0))
-
-        def _build_settings(self, parent):
-            t = self.theme()
-            pad = dict(padx=4)
-            title = tk.Label(parent, text=f"Sync settings — {platform.system()}", bg=t["surface_container_low"],
-                              fg=t["on_surface"], font=("", 13, "bold"), anchor="w")
-            title.pack(fill="x", **pad, pady=(18, 2))
-            self._labels.append((title, "surface_container_low", "on_surface"))
-            note = tk.Label(
-                parent,
-                text="Stored per OS in the same config file, so this OS's paths never overwrite the other's.",
-                bg=t["surface_container_low"], fg=t["on_surface_variant"], font=("", 9),
-                anchor="w", justify="left", wraplength=640,
-            )
-            note.pack(fill="x", **pad)
-            self._labels.append((note, "surface_container_low", "on_surface_variant"))
-
-            def field(label_text, hint_text):
-                lbl = tk.Label(parent, text=label_text, bg=t["surface_container_low"],
-                                fg=t["on_surface_variant"], font=("", 9, "bold"), anchor="w")
-                lbl.pack(fill="x", **pad, pady=(16, 5))
-                self._labels.append((lbl, "surface_container_low", "on_surface_variant"))
-                entry = tk.Entry(parent, font=("", 10), relief="flat", highlightthickness=1,
-                                  bg=t["surface"], fg=t["on_surface"], insertbackground=t["on_surface"],
-                                  highlightbackground=t["outline"], highlightcolor=t["primary"])
-                entry.pack(fill="x", padx=4, ipady=7)
-                # Tk's default Ctrl+A is Emacs-style "move to line start", not
-                # select-all — rebind to the conventional meaning.
-                entry.bind("<Control-a>", self._select_all_entry)
-                hint = tk.Label(parent, text=hint_text, bg=t["surface_container_low"],
-                                 fg=t["on_surface_variant"], font=("", 9), anchor="w",
-                                 justify="left", wraplength=640)
-                hint.pack(fill="x", **pad, pady=(5, 0))
-                self._labels.append((hint, "surface_container_low", "on_surface_variant"))
-                return entry
-
-            self.profile_entry = field(
-                "ZEN PROFILE FOLDER",
-                "Auto-detected via profiles.ini unless you type a path here. "
-                "Find yours at Zen → about:support → Profile Folder.",
-            )
-            self.sync_entry = field(
-                "SYNC FOLDER (the shared Data drive location)",
-                'Defaults to a "sync" folder next to this program — works automatically if this '
-                "program itself lives on the shared drive. Clear this field and Save to go back to that default.",
-            )
-            self.save_pill = Card(parent, 0, 40, self.on_save_settings, pill=True)
-            self.save_pill.pack(anchor="w", padx=4, pady=(18, 20))
-
-        # -- data / rendering ----------------------------------------------
-        def refresh(self):
-            self.state = get_state(self.config)
-            self._render(self.state)
-
-        def _poll(self):
-            self.refresh()
-            self.root.after(4000, self._poll)
-
-        def _render(self, state):
-            t = self.theme()
-
-            if state["zen_running"]:
-                fill, fg, dot = t["error_container"], t["on_error_container"], t["error"]
-                text = "●  Zen is running — quit it before syncing"
-            else:
-                fill, fg, dot = t["success_container"], t["on_success_container"], t["success_dot"]
-                text = "●  Zen is closed — ready to sync"
-            self.chip.set(fill, fg, t["surface"], "", text, "")
-
-            self.export_card.set(
-                t["primary_container"], t["on_primary_container"], t["surface"],
-                "↑", "Export", "Copy this Zen's tabs & workspaces to the shared drive",
-            )
-            self.import_card.set(
-                t["tertiary_container"], t["on_tertiary_container"], t["surface"],
-                "↓", "Import", "Restore tabs & workspaces from the shared drive",
-            )
-            self.save_pill.set(t["primary"], t["on_primary"], t["surface_container_low"],
-                                "", "Save settings", "")
-            self.theme_pill.set(t["surface_container_high"], t["on_surface"], t["surface"],
-                                 "", "Dark mode" if not self.dark else "Light mode", "")
-
-            # summary
-            for w in self.summary.inner.winfo_children():
-                w.destroy()
-            pad = dict(padx=4)
-            title = tk.Label(self.summary.inner, text="Last export", bg=t["surface_container_low"],
-                              fg=t["on_surface"], font=("", 13, "bold"), anchor="w")
-            title.pack(fill="x", **pad, pady=(18, 4))
-            if state["latest_export"] and state["summary"]:
-                m, s = state["latest_export"], state["summary"]
-                sub = tk.Label(
-                    self.summary.inner,
-                    text=f"{m['host']} ({m['os']})  ·  {m['exported_at']}",
-                    bg=t["surface_container_low"], fg=t["on_surface_variant"],
-                    font=("", 9), anchor="w",
-                )
-                sub.pack(fill="x", **pad)
-                totals = tk.Label(
-                    self.summary.inner,
-                    text=f"{s['total']} tabs   ·   {s['pinned']} pinned   ·   {len(s['workspaces'])} workspaces",
-                    bg=t["surface_container_low"], fg=t["on_surface"],
-                    font=("", 11, "bold"), anchor="w",
-                )
-                totals.pack(fill="x", **pad, pady=(8, 10))
-                for name, n in s["workspaces"]:
-                    row = tk.Frame(self.summary.inner, bg=t["surface_container"])
-                    row.pack(fill="x", padx=4, pady=3)
-                    tk.Label(row, text=name, bg=t["surface_container"], fg=t["on_surface"],
-                             font=("", 10), anchor="w").pack(side="left", padx=12, pady=8)
-                    tk.Label(row, text=str(n), bg=t["secondary_container"],
-                             fg=t["on_secondary_container"], font=("", 9, "bold"),
-                             padx=9, pady=2).pack(side="right", padx=12, pady=8)
-                tk.Frame(self.summary.inner, bg=t["surface_container_low"], height=14).pack()
-            else:
-                empty = tk.Label(self.summary.inner, text="No export found yet on the shared drive.",
-                                  bg=t["surface_container_low"], fg=t["on_surface_variant"],
-                                  font=("", 10), anchor="w")
-                empty.pack(fill="x", **pad, pady=(0, 18))
-            self.summary.set_bg(t["surface"], t["surface_container_low"])
-
-            # settings fields — only overwrite while the field isn't
-            # focused, so we never clobber something the user is mid-typing
-            focus = self.root.focus_get()
-            if focus not in (self.profile_entry, self.sync_entry):
-                self.profile_entry.delete(0, tk.END)
-                self.profile_entry.insert(0, state["settings"]["profile_dir_override"]
-                                           or state["settings"]["profile_dir_default"])
-                self.sync_entry.delete(0, tk.END)
-                self.sync_entry.insert(0, state["settings"]["sync_dir_override"]
-                                        or state["settings"]["sync_dir_default"])
-            self.settings.set_bg(t["surface"], t["surface_container_low"])
-            for entry in (self.profile_entry, self.sync_entry):
-                entry.configure(bg=t["surface"], fg=t["on_surface"],
-                                 insertbackground=t["on_surface"],
-                                 highlightbackground=t["outline"], highlightcolor=t["primary"])
-
-        def snackbar(self, message, error=False):
-            t = self.theme()
-            self.snackbar_lbl.configure(
-                text=message,
-                fg=t["on_error_container"] if error else t["on_success_container"],
-                bg=t["error_container"] if error else t["success_container"],
-            )
-            if self._snackbar_job:
-                self.root.after_cancel(self._snackbar_job)
-            self._snackbar_job = self.root.after(5000, self._clear_snackbar)
-
-        def _clear_snackbar(self):
-            t = self.theme()
-            self.snackbar_lbl.configure(text="", bg=t["surface"])
-            self._snackbar_job = None
-
-        # -- actions ---------------------------------------------------
-        def on_export(self):
-            try:
-                result = do_export(self.config)
-                self.snackbar(f"Exported {len(result['copied'])} file(s).")
-            except RuntimeError as e:
-                self.snackbar(str(e), error=True)
-            self.refresh()
-
-        def on_import(self):
-            try:
-                result = do_import(self.config)
-                self.snackbar(f"Imported {len(result['restored'])} file(s). Now launch Zen.")
-            except RuntimeError as e:
-                self.snackbar(str(e), error=True)
-            self.refresh()
-
-        def on_save_settings(self):
-            profile_val = self.profile_entry.get().strip()
-            sync_val = self.sync_entry.get().strip()
-            # typing the shown default back in is equivalent to leaving it blank
-            if profile_val == self.state["settings"]["profile_dir_default"]:
-                profile_val = ""
-            if sync_val == self.state["settings"]["sync_dir_default"]:
-                sync_val = ""
-            save_os_config({"profile_dir": profile_val, "sync_dir": sync_val})
-            self.config = load_config()
-            self.snackbar("Settings saved.")
-            self.refresh()
-
-    root = tk.Tk(className="zen-tab-sync")
-    root.title("Zen Tab Sync")
-    icon_dir = _resource_dir() / "assets" / "icons"
-    icon_images = []
-    for size in (16, 32, 48, 64, 128, 256):
-        icon_path = icon_dir / f"zen-tab-sync-{size}.png"
-        if icon_path.exists():
-            try:
-                icon_images.append(tk.PhotoImage(file=str(icon_path)))
-            except tk.TclError:
-                pass
-    if icon_images:
-        root.iconphoto(True, *icon_images)
-        root._icon_images = icon_images  # keep references alive (Tk needs the objects to persist)
-    root.geometry("760x860")
-    root.minsize(600, 480)
-    root.app = App(root)
-    root.mainloop()
+    found = pyside6_version()
+    if not found or found < MIN_PYSIDE6:
+        print(_missing_qt_message(found), file=sys.stderr)
+        sys.exit(2)
+    sys.path.insert(0, str(_resource_dir()))
+    import zen_tab_sync_qt
+    sys.exit(zen_tab_sync_qt.run(sys.modules[__name__]))
 
 
 def main():
@@ -1050,6 +909,7 @@ def main():
         description="Zen Tab Sync — sync Zen tabs/workspaces between OSes via a shared drive."
     )
     parser.add_argument("--cli", choices=["export", "import", "status"], help="Run headless, no GUI.")
+    parser.add_argument("--version", action="version", version=f"Zen Tab Sync {APP_VERSION}")
     args = parser.parse_args()
 
     if args.cli:

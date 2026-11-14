@@ -2,10 +2,10 @@
 
 Carries your open Zen tabs, pinned folders, and workspaces between a Fedora
 and a Windows install that dual-boot the same machine, using a shared Data
-drive as the go-between. One program, one file (`zen_tab_sync.py`), with a
-native Material 3 Expressive-styled desktop window — no browser involved,
-so running it never reopens Zen (which would happen if it launched your
-default browser and Zen is set as that).
+drive as the go-between. It has a Material 3 Expressive desktop window
+(PySide6 + Qt Quick), with no browser involved, so running it never reopens
+Zen (which would happen if it launched your default browser and Zen is set
+as that).
 
 It works by copying Zen's own session-state files (`zen-sessions.jsonlz4`
 and friends) rather than reopening a list of URLs, so pinned tabs, nested
@@ -17,11 +17,14 @@ state moves.
 
 ## Requirements
 
-- Python 3.7+ with Tkinter, on both OSes. Tkinter ships with the standard
-  python.org Windows installer by default. On Fedora it's a separate
-  package if it's ever missing: `sudo dnf install python3-tkinter`
-  (already present on this machine — confirmed while building this).
-  No `pip install` needed either way.
+- Python 3.9+ on both OSes.
+- For the window: PySide6 6.9 or newer.
+  - Fedora: `sudo dnf install python3-pyside6` (the RPM installs it for you).
+  - Windows: `ZenTabSync.exe` checks for it on start and offers to install
+    it with pip, for your user only (about 100 MB). If Python itself is
+    missing it offers to install that too, through winget. By hand:
+    `py -m pip install --user "PySide6-Essentials>=6.9"`.
+- The command line (`--cli`) needs only Python's standard library.
 
 ## Running it
 
@@ -29,35 +32,61 @@ state moves.
 python3 zen_tab_sync.py
 ```
 
-Opens a small native window — a real desktop app, not a browser tab.
-Closing the window (or Ctrl+C in the terminal) stops it. Buttons:
-**Export** (copy this OS's tabs to the shared drive) and **Import**
-(restore tabs from the shared drive into this OS). The status chip at the
-top warns when Zen is still running — Zen has to be closed first, since it
-rewrites these files while open; clicking anyway just reports that back
-rather than doing something unsafe.
+The window has three pages:
 
-The **Zen profile folder** and **Sync folder** fields lower in the window
-are always visible and editable — pre-filled with the auto-detected path,
-or your override if you've set one. Edit and hit **Save settings** if
-auto-detection ever guesses wrong. Settings are stored per OS in the same
-config file, so Linux and Windows keep separate paths without clobbering
-each other.
+- **Sync** says what to do next. Export is always the main button (Enter
+  runs it), with Import beside it. When the drive holds tabs the other OS
+  exported after Zen last saved here, it says so before you overwrite them.
+  Below, a card compares this PC and the drive workspace by workspace, as
+  "if you export" or "if you import", and warns about workspaces an import
+  would drop. Zen must be closed: the page checks every 4 seconds, and the
+  buttons explain why they can't run while it's open.
+- **History** lists the exports kept on the drive and the backups taken on
+  this PC before each import. Any of them can be restored (after a fresh
+  backup of what's in Zen now). After an import or restore, **Undo** puts
+  back what was there before.
+- **Settings** has this OS's Zen profile folder and sync folder (both
+  auto-detected; change them if detection guesses wrong), System / Light /
+  Dark theme and color: four built-in schemes, or **KDE accent**, which
+  builds the scheme from the accent color in Plasma's System Settings and
+  follows it live when you change it (on Windows, the Windows accent), whether to open Zen after importing, and how
+  many exports to keep (20 by default; older ones are deleted from the
+  drive after each export). Settings are stored per OS in the same config
+  file, so Linux and Windows keep separate paths without clobbering each
+  other.
 
-For scripting/headless use, the old CLI is still there:
+For scripting/headless use, the CLI is still there, unchanged:
 
 ```bash
 python3 zen_tab_sync.py --cli export   # or import / status
 ```
 
+On Windows, `ZenTabSync.exe` is a small launcher: it finds your Python,
+installs PySide6 if needed, and runs the app. `ZenTabSync.exe --cli status`
+works too. Build it with `packaging\windows\build.bat`.
+
+## Upgrading from 1.x
+
+2.0 reads and writes the same sync folder (`latest/`, `history/`,
+`manifest.json`), the same backups folder and the same config file, so you
+can upgrade one OS at a time: 1.x and 2.0 import each other's exports.
+New manifest and config keys are extras that 1.x ignores. Two differences:
+
+- 2.0 keeps the newest 20 exports in `history/` and deletes older ones,
+  including ones 1.x wrote. Change the number, or turn history off, in
+  Settings.
+- The window needs PySide6 (above); the CLI doesn't.
+
 ## Can I just copy this whole folder onto the Data drive and run it from there on whichever OS?
 
 **Yes — and that's now the easiest setup.** A few things make that work:
 
-- It's a single, dependency-free `.py` file. Python doesn't care what
+- It's plain Python and QML files. Python doesn't care what
   drive/filesystem a script lives on, or which OS wrote it — reading and
   running it from an NTFS-mounted drive works identically to running it
-  from a local disk, on both Fedora and Windows.
+  from a local disk, on both Fedora and Windows. Each OS needs its own
+  PySide6 installed locally (see Requirements); put `ZenTabSync.exe` in the
+  same folder and it uses the files beside it.
 - By default, the sync data folder is just `sync/` **next to the script
   itself**, not a hardcoded `/mnt/Data` or `D:\` path. If the program lives
   on the Data drive, that folder naturally lives on the Data drive too —
@@ -77,9 +106,9 @@ To set it up this way: move this whole folder onto the Data drive (e.g.
 `D:\Zen Tab Sync` on Windows), and run `python3 zen_tab_sync.py` from
 there on whichever OS you're booted into. On Fedora, make sure the drive
 is mounted first (`sudo mount /mnt/Data` if it's not already, per
-`/etc/fstab`). On Windows, just confirm Python is installed
-(`python --version` in a terminal) and note the actual drive letter,
-which may not be `D:`.
+`/etc/fstab`). On Windows, run `ZenTabSync.exe` from there (or
+`py zen_tab_sync.py` once PySide6 is installed), and note the actual drive
+letter, which may not be `D:`.
 
 If you'd rather keep separate local copies of the program on each OS and
 only sync the *data*, that still works — just set the sync-folder override
@@ -89,12 +118,13 @@ on Fedora, `D:\ZenTabSync` on Windows, or wherever you'd like).
 ## Safety notes
 
 - Both Export and Import refuse to run while Zen is open.
-- Import always backs up the profile's current state files first, into
-  `<profile>/zen_tab_sync_backups/<timestamp>/`, so a bad import can be
-  undone by copying them back manually.
+- Import (and Restore) always backs up the profile's current state files
+  first, into `<profile>/zen_tab_sync_backups/<timestamp>/`, so it can be
+  undone: from the Undo button, from History, or by copying them back by
+  hand.
 - Every export also writes a timestamped snapshot under
   `<sync folder>/history/`, in case you need to roll back further than
-  the last one.
+  the last one. The newest 20 are kept (see Settings).
 - The app guards against a specific footgun: if the sync folder resolves
   to somewhere like `/mnt/Data` while that drive isn't actually mounted,
   it refuses instead of silently writing into the empty mountpoint

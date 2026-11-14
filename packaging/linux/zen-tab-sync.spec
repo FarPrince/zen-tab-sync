@@ -1,5 +1,5 @@
 Name:           zen-tab-sync
-Version:        1.0.1
+Version:        2.0.0
 Release:        1%{?dist}
 Summary:        Sync Zen browser tabs and workspaces between Fedora and Windows
 
@@ -9,25 +9,30 @@ Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
 
 Requires:       python3
-Requires:       python3-tkinter
+# The window is Qt Quick: PySide6 6.9+ and the QML modules it imports
+Requires:       python3-pyside6 >= 6.9
+Requires:       qt6-qtdeclarative
 
 %description
 Zen Tab Sync copies Zen browser's tab/workspace session-state files
 byte-for-byte between a Fedora and a Windows install (dual-boot, same
 machine) via a shared drive, so pinned tabs, nested folders, and
 workspace structure survive exactly instead of being flattened into a
-plain URL list. Includes a native Tkinter GUI and a --cli mode for
-scripted use.
+plain URL list. Includes a Material 3 Expressive desktop window (PySide6 +
+Qt Quick) and a --cli mode for scripted use.
 
 %prep
 %setup -q
 
 %build
-# Nothing to build — pure Python, stdlib only.
+# Nothing to build: Python and QML.
 
 %install
 rm -rf %{buildroot}
 install -Dm755 zen_tab_sync.py %{buildroot}%{_datadir}/zen-tab-sync/zen_tab_sync.py
+install -Dm644 zen_tab_sync_qt.py %{buildroot}%{_datadir}/zen-tab-sync/zen_tab_sync_qt.py
+mkdir -p %{buildroot}%{_datadir}/zen-tab-sync/qml
+cp -a qml/. %{buildroot}%{_datadir}/zen-tab-sync/qml/
 install -Dm644 zen_tab_sync_config.example.json %{buildroot}%{_datadir}/zen-tab-sync/zen_tab_sync_config.example.json
 install -Dm644 README.md %{buildroot}%{_datadir}/zen-tab-sync/README.md
 
@@ -41,7 +46,7 @@ done
 # Also alongside the script itself, so the app's own window/taskbar icon
 # (loaded at runtime relative to its install dir) resolves the same way it
 # does when run portably from the shared drive.
-for size in 16 32 48 64 128 256; do
+for size in 16 24 32 48 64 128 256; do
   install -Dm644 assets/icons/zen-tab-sync-${size}.png \
     %{buildroot}%{_datadir}/zen-tab-sync/assets/icons/zen-tab-sync-${size}.png
 done
@@ -58,6 +63,7 @@ chmod 755 %{buildroot}%{_bindir}/zen-tab-sync
 %{_datadir}/zen-tab-sync/
 %{_datadir}/applications/zen-tab-sync.desktop
 %{_datadir}/icons/hicolor/*/apps/zen-tab-sync.png
+%license qml/M3E/fonts/LICENSE-MaterialIcons.txt
 
 %post
 /bin/touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
@@ -70,6 +76,14 @@ chmod 755 %{buildroot}%{_bindir}/zen-tab-sync
 /usr/bin/update-desktop-database %{_datadir}/applications &>/dev/null || :
 
 %changelog
+* Sat Nov 14 2026 FarPrince <128195764+FarPrince@users.noreply.github.com> - 2.0.0-1
+- New Material 3 Expressive window in Qt Quick (PySide6), replacing Tkinter:
+  Sync page that compares this PC and the drive workspace by workspace,
+  History of exports and backups with Restore, Undo after an import,
+  System/Light/Dark theme and accent colors.
+- Keeps the last 20 exports in history (configurable); older ones are deleted.
+- Same sync folder layout, manifest and config file as 1.x.
+
 * Thu Aug 13 2026 FarPrince <128195764+FarPrince@users.noreply.github.com> - 1.0.1-1
 - Fix window/taskbar icon not matching the app icon (Tk never set iconphoto
   or a distinct WM_CLASS, so the window manager fell back to a generic icon).
