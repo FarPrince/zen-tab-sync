@@ -278,9 +278,9 @@ PageScroll {
             text: ago < 2 ? "Checked just now" : "Checked " + ago + " s ago"
             Timer {
                 interval: 1000; repeat: true; running: p.visible
-                onTriggered: checked.ago = Math.round(Date.now() / 1000 - (p.st.checkedAt || 0))
+                onTriggered: checked.ago = Math.round(Date.now() / 1000 - (Backend.checkedAt || 0))
             }
-            Connections { target: Backend; function onStateChanged() { checked.ago = 0 } }
+            Connections { target: Backend; function onCheckedChanged() { checked.ago = 0 } }
         }
     }
 

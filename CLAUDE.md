@@ -91,7 +91,9 @@ package, to keep the whole program dependency-free. This decoder is only
 ever used for *reading* (to build the human-readable workspace/tab-count
 summary shown in the GUI and `--cli status`) — the actual sync mechanism
 never parses or rewrites Zen's session files, it only copies them
-byte-for-byte (`atomic_copy`, write-to-temp-then-rename). `SYNC_FILES`
+byte-for-byte (`atomic_copy`, write-to-temp-then-rename). `read_summary`
+and the session digests behind `in_sync` are cached by file mtime and size
+(`_FileCache`, thread-safe), since the window polls `get_state` every 4 s. `SYNC_FILES`
 lists exactly which files under the Zen profile directory get copied.
 
 **Safety checks live in the core functions, not the UI.** Both
@@ -99,8 +101,11 @@ lists exactly which files under the Zen profile directory get copied.
 proceed if Zen is open (Zen periodically rewrites these files while
 running). Every write into the profile goes through
 `_restore_into_profile`, which backs up the current files first (and
-records in `backup.json` which files didn't exist, so restoring that
-backup removes them: that's how Undo reverses an import exactly). The GUI's Export/Import buttons are never
+records in `backup.json`, before touching the profile, which files didn't
+exist, so restoring that backup removes them: that's how Undo reverses an
+import exactly, even one that failed partway). `do_export` deletes
+`latest/manifest.json` before copying, so a failed export leaves no export
+rather than new files under the old manifest. The GUI's Export/Import buttons are never
 truly disabled — clicking always calls the real function and reports
 whatever it returns, so the GUI can't get out of sync with the actual
 safety check.
@@ -110,8 +115,8 @@ safety check.
 so `--cli` works without Qt. Layers:
 - `zen_tab_sync_qt.Backend` is the only bridge. It runs core calls on a
   one-thread pool (results come back through a queued signal), polls
-  `get_state` every 4 s, caches `read_summary` by file mtime (decoding a big
-  session takes ~0.2 s), and adds display fields in `_decorate` (`local`,
+  `get_state` every 4 s (emitting `stateChanged` only when the state differs;
+  `checkedAt` ticks on every poll), and adds display fields in `_decorate` (`local`,
   `drive`, `when` strings, workspace icons mapped from Zen's
   `chrome://…/selectable/<name>.svg` to Material code points in
   `ZEN_ICONS`). QML never touches the disk.

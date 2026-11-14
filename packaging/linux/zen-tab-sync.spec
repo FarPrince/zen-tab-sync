@@ -1,5 +1,5 @@
 Name:           zen-tab-sync
-Version:        2.0.0
+Version:        2.0.1
 Release:        1%{?dist}
 Summary:        Sync Zen browser tabs and workspaces between Fedora and Windows
 
@@ -76,6 +76,16 @@ chmod 755 %{buildroot}%{_bindir}/zen-tab-sync
 /usr/bin/update-desktop-database %{_datadir}/applications &>/dev/null || :
 
 %changelog
+* Sat Nov 14 2026 FarPrince <128195764+FarPrince@users.noreply.github.com> - 2.0.1-1
+- The config file is saved atomically, and an unreadable one is kept aside
+  instead of being overwritten (which lost the other OS's settings).
+- Import and restore write their backup record before touching Zen's
+  profile, so Undo is exact even after one that failed partway.
+- A failed export leaves no export on the drive rather than a mix of new
+  files under the old manifest.
+- Lighter polling: session hashes and summaries are cached by file, the
+  window only redraws when something changed, faster session decoding.
+
 * Sat Nov 14 2026 FarPrince <128195764+FarPrince@users.noreply.github.com> - 2.0.0-1
 - New Material 3 Expressive window in Qt Quick (PySide6), replacing Tkinter:
   Sync page that compares this PC and the drive workspace by workspace,

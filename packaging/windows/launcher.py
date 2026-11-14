@@ -13,7 +13,8 @@ app's own files and runs them with the Python already installed on the PC:
 
 The app's files come from beside the exe when they're there (a portable
 folder on the shared drive), otherwise from the copy inside the exe,
-unpacked once per version to %LOCALAPPDATA%\\ZenTabSync. Either way
+unpacked once per build (keyed by a hash of the files) to
+%LOCALAPPDATA%\\ZenTabSync. Either way
 ZEN_TAB_SYNC_HOME points at the exe's folder, so the config file and the
 sync/ folder stay beside the exe as they did in 1.x.
 
@@ -24,15 +25,17 @@ Standard library only: this file is what PyInstaller freezes.
 """
 
 import ctypes
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 APP_FILES = ["zen_tab_sync.py", "zen_tab_sync_qt.py", "qml", "assets"]
 MIN_PYTHON = (3, 9)
 MIN_PYSIDE6 = (6, 9)
@@ -45,6 +48,7 @@ CREATE_NEW_CONSOLE, CREATE_NO_WINDOW = 0x00000010, 0x08000000
 EXE_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 LOCAL = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ZenTabSync"
 LOG = LOCAL / "launcher.log"
+PYTHON_CACHE = LOCAL / "python.txt"  # the Python that worked last time, tried first
 
 
 def message(text, flags=MB_OK):
@@ -62,12 +66,28 @@ def log(text):
 
 # ---- the app's files ---------------------------------------------------------
 
+def bundle_id(bundled: Path) -> str:
+    """A short hash of the bundled app files, so a rebuilt exe never runs an
+    older unpacked copy that has the same version number."""
+    h = hashlib.sha256()
+    for name in APP_FILES:
+        src = bundled / name
+        files = sorted(src.rglob("*")) if src.is_dir() else [src]
+        for f in files:
+            if f.is_file():
+                h.update(f.relative_to(bundled).as_posix().encode() + b"\0" + f.read_bytes())
+    return h.hexdigest()[:12]
+
+
 def app_dir() -> Path:
     if (EXE_DIR / "zen_tab_sync.py").exists() and (EXE_DIR / "qml" / "Main.qml").exists():
         return EXE_DIR
     bundled = Path(getattr(sys, "_MEIPASS", EXE_DIR))
-    target = LOCAL / f"app-{APP_VERSION}"
+    target = LOCAL / f"app-{APP_VERSION}-{bundle_id(bundled)}"
     if not (target / "zen_tab_sync.py").exists():
+        for old in LOCAL.glob("app-*"):  # earlier builds; one still running keeps its files
+            if old != target:
+                shutil.rmtree(old, ignore_errors=True)
         tmp = LOCAL / f".app-{APP_VERSION}-{os.getpid()}"
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
@@ -111,7 +131,28 @@ def probe(cmd):
 
 
 def find_python():
-    """The best Python found: one with PySide6 if any has it, else the newest."""
+    """The best Python found: one with PySide6 if any has it, else the newest.
+    The one that worked last time is tried alone first, so a normal start
+    probes a single interpreter."""
+    try:
+        last = PYTHON_CACHE.read_text(encoding="utf-8").strip()
+    except OSError:
+        last = ""
+    if last and Path(last).exists():
+        r = probe([last])
+        if r and r[1] >= MIN_PYTHON and r[2] and r[2] >= MIN_PYSIDE6:
+            return r
+    best = scan_pythons()
+    if best and best[2] and best[2] >= MIN_PYSIDE6:
+        try:
+            LOCAL.mkdir(parents=True, exist_ok=True)
+            PYTHON_CACHE.write_text(best[0], encoding="utf-8")
+        except OSError:
+            pass
+    return best
+
+
+def scan_pythons():
     candidates = []
     if shutil.which("py"):
         candidates.append(["py", "-3"])
@@ -125,8 +166,16 @@ def find_python():
         for exe in sorted(base.glob("Python3*\\python.exe"), reverse=True):
             candidates.append([str(exe)])
     found = []
-    for cmd in candidates:
-        r = probe(cmd)
+    results = [None] * len(candidates)  # each probe starts a Python: run them side by side
+
+    def run(i):
+        results[i] = probe(candidates[i])
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(candidates))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for r in results:
         if r and r[1] >= MIN_PYTHON and r[0] not in (f[0] for f in found):
             found.append(r)
     if not found:

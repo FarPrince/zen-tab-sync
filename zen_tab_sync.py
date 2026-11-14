@@ -26,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -50,7 +51,7 @@ SCRIPT_DIR = (
     else Path(__file__).resolve().parent
 )
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 
 
 def _resource_dir() -> Path:
@@ -132,8 +133,14 @@ def _lz4_block_decompress(data: bytes, out_size: int) -> bytes:
                     break
         match_len += 4
         start = len(out) - offset
-        for j in range(match_len):
-            out.append(out[start + j])
+        if offset == 0 or start < 0:
+            raise ValueError("corrupt LZ4 block")
+        if offset >= match_len:
+            out += out[start:start + match_len]
+        else:  # the match overlaps what it writes: it repeats the last [offset] bytes
+            reps, rest = divmod(match_len, offset)
+            chunk = out[start:]
+            out += chunk * reps + chunk[:rest]
     return bytes(out[:out_size])
 
 
@@ -146,18 +153,52 @@ def read_mozlz4(path: Path):
     return json.loads(decompressed)
 
 
+class _FileCache:
+    """Results computed from a file, reused while its size and mtime don't
+    change. The window polls get_state every few seconds from more than one
+    worker thread, so this is locked."""
+
+    def __init__(self, fn, limit=64):
+        self._fn, self._limit, self._data = fn, limit, {}
+        self._lock = threading.Lock()
+
+    def __call__(self, path: Path):
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        key = (str(path), st.st_mtime_ns, st.st_size)
+        with self._lock:
+            if key in self._data:
+                return self._data[key]
+        value = self._fn(path)
+        with self._lock:
+            if len(self._data) >= self._limit:
+                self._data.clear()
+            self._data[key] = value
+        return value
+
+
+def _summarize_sessions(sessions_path: Path):
+    try:
+        return _summarize_session_data(read_mozlz4(sessions_path))
+    except Exception:
+        return None
+
+
+_summary_cache = _FileCache(_summarize_sessions)
+
+
 def read_summary(export_dir: Path):
     """Tab counts from a folder's zen-sessions.jsonlz4 (a profile, an export
     or a backup), or None. [workspaces] is (name, tabs) by size, as 1.x
     printed it; [spaces] is every workspace in Zen's own order, with its
-    icon (an emoji, a chrome://…/name.svg, or None) and tab count."""
-    sessions_path = Path(export_dir) / "zen-sessions.jsonlz4"
-    if not sessions_path.exists():
-        return None
-    try:
-        data = read_mozlz4(sessions_path)
-    except Exception:
-        return None
+    icon (an emoji, a chrome://…/name.svg, or None) and tab count.
+    Decoding a big session is slow, so results are cached by file mtime."""
+    return _summary_cache(Path(export_dir) / "zen-sessions.jsonlz4")
+
+
+def _summarize_session_data(data):
     spaces = {s["uuid"]: s.get("name", "?") for s in data.get("spaces", []) if "uuid" in s}
     counts = Counter()
     pinned = 0
@@ -205,6 +246,10 @@ def get_os_config(config: dict) -> dict:
 
 def save_os_config(patch: dict) -> dict:
     config = load_config()
+    if not config and CONFIG_PATH.exists() and CONFIG_PATH.stat().st_size:
+        # Unreadable (cut short by a crash?): keep it aside rather than
+        # overwrite the other OS's section with nothing.
+        shutil.copyfile(CONFIG_PATH, CONFIG_PATH.with_name(CONFIG_PATH.name + ".bad"))
     section = config.setdefault(os_key(), {})
     section.update(patch)
     if patch.get("theme") in ("light", "dark"):
@@ -214,8 +259,8 @@ def save_os_config(patch: dict) -> dict:
     for k in list(section.keys()):
         if section[k] is None or section[k] == "":
             del section[k]
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(config, indent=2))
+    # Atomic: the file is shared by both OSes, so a half-written one would lose both.
+    atomic_write_text(CONFIG_PATH, json.dumps(config, indent=2))
     return config
 
 
@@ -446,7 +491,7 @@ def os_label(os_name: str = None) -> str:
     return {"Darwin": "macOS"}.get(os_name, os_name)
 
 
-def _file_digest(path: Path):
+def _sha256(path: Path):
     try:
         h = hashlib.sha256()
         with open(path, "rb") as f:
@@ -455,6 +500,19 @@ def _file_digest(path: Path):
         return h.hexdigest()
     except OSError:
         return None
+
+
+_file_digest = _FileCache(_sha256)  # get_state compares sessions on every poll
+
+
+def same_content(a: Path, b: Path) -> bool:
+    try:
+        if a.stat().st_size != b.stat().st_size:
+            return False
+    except OSError:
+        return False
+    da = _file_digest(a)
+    return da is not None and da == _file_digest(b)
 
 
 def mount_point(path: Path):
@@ -553,11 +611,16 @@ def do_export(config: dict) -> dict:
     keep_history = bool(get_setting(config, "keep_history"))
     history_dir = sync_dir / "history" / f"{timestamp}-{host_tag}"
 
+    # Take the old manifest away first: if the copy fails partway, the drive
+    # then holds no export rather than new files under the old manifest,
+    # which the other OS would import as a mismatched set.
+    (latest_dir / "manifest.json").unlink(missing_ok=True)
     copied, missing = [], []
     for rel in SYNC_FILES:
         src = profile_dir / rel
         if not src.exists():
             missing.append(rel)
+            (latest_dir / rel).unlink(missing_ok=True)  # a stale copy from an older export
             continue
         atomic_copy(src, latest_dir / rel)
         if keep_history:
@@ -606,29 +669,19 @@ def _restore_into_profile(config: dict, src_dir: Path, files: list, reason: str,
     backup_dir = _new_backup_dir(profile_dir)
     summary_before = read_summary(profile_dir)
 
-    restored, backed_up, absent_before = [], [], []
-    for rel in files:
-        src = src_dir / rel
-        if not src.exists():
-            continue
+    to_copy = [rel for rel in files if (src_dir / rel).exists()]
+    to_remove = [rel for rel in remove if rel not in to_copy and (profile_dir / rel).exists()]
+
+    # Back up everything and record it before the profile is touched, so a
+    # failure partway can still be undone exactly from this backup.
+    backed_up, absent_before = [], []
+    for rel in to_copy + to_remove:
         dst = profile_dir / rel
         if dst.exists():
             atomic_copy(dst, backup_dir / rel)
             backed_up.append(rel)
         else:
             absent_before.append(rel)
-        atomic_copy(src, dst)
-        restored.append(rel)
-    removed = []
-    for rel in remove:
-        dst = profile_dir / rel
-        if rel in restored or not dst.exists():
-            continue
-        atomic_copy(dst, backup_dir / rel)
-        backed_up.append(rel)
-        dst.unlink()
-        removed.append(rel)
-
     info = {
         "created_at": backup_dir.name[:15],
         "created_epoch": time.time(),
@@ -641,6 +694,14 @@ def _restore_into_profile(config: dict, src_dir: Path, files: list, reason: str,
     }
     if backed_up or absent_before:
         atomic_write_text(backup_dir / "backup.json", json.dumps(info, indent=2))
+
+    restored, removed = [], []
+    for rel in to_copy:
+        atomic_copy(src_dir / rel, profile_dir / rel)
+        restored.append(rel)
+    for rel in to_remove:
+        (profile_dir / rel).unlink()
+        removed.append(rel)
     return {"restored": restored, "removed": removed, "backup_dir": str(backup_dir)}
 
 
@@ -799,8 +860,7 @@ def get_state(config: dict) -> dict:
         state["local_mtime"] = None
     state["in_sync"] = bool(
         manifest and local_sessions
-        and _file_digest(local_sessions) is not None
-        and _file_digest(local_sessions) == _file_digest(sync_dir / "latest" / "zen-sessions.jsonlz4")
+        and same_content(local_sessions, sync_dir / "latest" / "zen-sessions.jsonlz4")
     )
     from_here = bool(manifest and manifest.get("os") == platform.system() and manifest.get("host") == platform.node())
     state["latest_from_here"] = from_here

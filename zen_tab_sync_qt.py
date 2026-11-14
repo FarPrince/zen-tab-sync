@@ -203,6 +203,7 @@ class Backend(QObject):
     phaseChanged = Signal()
     historyChanged = Signal()
     accentChanged = Signal()
+    checkedChanged = Signal()
     toast = Signal(str, bool, str)  # message, is error, action ("" / "history" / "undo" / "openzen")
 
     def __init__(self, core, app):
@@ -210,6 +211,7 @@ class Backend(QObject):
         self.core = core
         self.app = app
         self._state = {}
+        self._checked_at = 0.0
         self._busy = ""
         self._phase = {}
         self._exports = []
@@ -220,42 +222,26 @@ class Backend(QObject):
         self._slow = ThreadPoolExecutor(max_workers=1, thread_name_prefix="zts-summary")
         self._results = _Results()
         self._results.done.connect(self._on_done)
-        self._install_summary_cache()
 
         self._timer = QTimer(self)
         self._timer.setInterval(POLL_SECONDS * 1000)
         self._timer.timeout.connect(self.refresh)
         self._timer.start()
+        self._accent_src = self._accent()  # re-read only when kdeglobals or the palette changes
         self._accent_cache = {}
         app.paletteChanged.connect(lambda *_: self._check_accent())
         self._watch_kdeglobals()
-
-    def _install_summary_cache(self):
-        """get_state runs every few seconds and decodes the whole session file
-        each time; reuse the result while the file is unchanged."""
-        original = self.core.read_summary
-        cache = {}
-
-        def cached(folder):
-            path = Path(folder) / "zen-sessions.jsonlz4"
-            try:
-                st = path.stat()
-                key = (str(path), st.st_mtime_ns, st.st_size)
-            except OSError:
-                return None
-            if key not in cache:
-                if len(cache) > 64:
-                    cache.clear()
-                cache[key] = original(folder)
-            return cache[key]
-
-        self.core.read_summary = cached
 
     # ---- properties -------------------------------------------------------
 
     @Property("QVariantMap", notify=stateChanged)
     def state(self):
         return self._state
+
+    @Property(float, notify=checkedChanged)
+    def checkedAt(self):
+        """When the last poll finished (it emits even when the state is unchanged)."""
+        return self._checked_at
 
     @Property(str, notify=busyChanged)
     def busy(self):
@@ -285,7 +271,7 @@ class Backend(QObject):
     @Property("QVariantMap", notify=accentChanged)
     def accent(self):
         """The desktop accent and a light and dark scheme made from it."""
-        rgb, label = self._accent()
+        rgb, label = self._accent_src
         if self._accent_cache.get("key") != (rgb, label):
             self._accent_cache = {"key": (rgb, label), "value": {
                 "color": "#%02x%02x%02x" % rgb, "label": label,
@@ -314,7 +300,9 @@ class Backend(QObject):
         self._watcher.directoryChanged.connect(changed)
 
     def _check_accent(self):
-        if self._accent() != self._accent_cache.get("key"):
+        src = self._accent()
+        if src != self._accent_src:
+            self._accent_src = src
             self.accentChanged.emit()
 
     @Property("QVariantMap", constant=True)
@@ -393,11 +381,16 @@ class Backend(QObject):
         if kind == "state":
             self._refreshing = False
             if result is not None:
-                self._state = self._decorate(result)
                 if self._phase and result.get("zen_running"):
                     self._phase = {}  # Zen opened since: what we just did is old news
                     self.phaseChanged.emit()
-                self.stateChanged.emit()
+                new = self._decorate(result)
+                # Every poll makes a new map; only re-run the QML's bindings when something in it changed
+                if {**new, "checkedAt": None} != {**self._state, "checkedAt": None}:
+                    self._state = new
+                    self.stateChanged.emit()
+                self._checked_at = new["checkedAt"]
+                self.checkedChanged.emit()
             return
         if kind == "history":
             self._exports, self._backups = result
