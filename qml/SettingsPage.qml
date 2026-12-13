@@ -279,6 +279,16 @@ PageScroll {
             }
         }
         SettingRow {
+            title: "Sync mods and settings"
+            note: "Zen mods, preferences and extension settings. Password managers and VPNs are left out. Only the latest export holds them, not history."
+            MSwitch {
+                objectName: "syncSettings"
+                checked: p.s.sync_settings !== false
+                anchors.verticalCenter: parent.verticalCenter
+                onToggled: (on) => Backend.saveSetting("sync_settings", on)
+            }
+        }
+        SettingRow {
             title: "Keep export history"
             note: "Each export is also copied to the drive's history folder."
             MSwitch {
@@ -340,7 +350,7 @@ PageScroll {
         title: "About"
         SettingRow {
             title: "Zen Tab Sync " + Backend.version
-            note: "Copies Zen's session files between Fedora and Windows through a shared drive. Cookies, logins, history and extensions are not synced."
+            note: "Copies Zen's tabs, mods and settings between Fedora and Windows through a shared drive. Cookies, logins, history and the extensions themselves are not synced."
         }
         Text { text: "Command line"; color: p.cs.fgSurface; font.pixelSize: 15; font.weight: Font.DemiBold; topPadding: 6 }
         Text { text: "Same Export and Import, for scripts."; color: p.cs.fgSurfaceVariant; font.pixelSize: 13; bottomPadding: 10 }

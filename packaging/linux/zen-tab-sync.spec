@@ -1,5 +1,5 @@
 Name:           zen-tab-sync
-Version:        2.0.1
+Version:        2.1.0
 Release:        1%{?dist}
 Summary:        Sync Zen browser tabs and workspaces between Fedora and Windows
 
@@ -76,6 +76,9 @@ chmod 755 %{buildroot}%{_bindir}/zen-tab-sync
 /usr/bin/update-desktop-database %{_datadir}/applications &>/dev/null || :
 
 %changelog
+* Sun Dec 13 2026 FarPrince <128195764+FarPrince@users.noreply.github.com> - 2.1.0-1
+- Sync Zen mods, preferences and extension settings
+
 * Sat Nov 14 2026 FarPrince <128195764+FarPrince@users.noreply.github.com> - 2.0.1-1
 - The config file is saved atomically, and an unreadable one is kept aside
   instead of being overwritten (which lost the other OS's settings).

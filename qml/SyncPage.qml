@@ -102,6 +102,8 @@ PageScroll {
         if (zenOpen || !drive || !local) { Backend.importNow(); return }
         const gone = rows("import").filter(r => r.cls === "gone")
         const items = [{ icon: Icons.archive, text: "The " + tabs(local.tabs) + " here are backed up first. You can undo from the message that follows, or from History." }]
+        if (drive.settings)
+            items.push({ icon: Icons.settings, text: "Mods and settings here are replaced too, and backed up: " + drive.settings + "." })
         for (const g of gone) items.push({ icon: Icons.warning, bad: true, text: g.name + " (" + tabs(g.here) + ") isn't in the export, so it won't be in Zen afterwards." })
         p.app.confirm({ icon: Icons.download, headline: "Replace the tabs in this Zen?",
                         text: "Zen here gets the " + tabs(drive.tabs) + " " + (drive.fromHere ? "this PC" : drive.osLabel) + " exported " + drive.whenShort + ".",

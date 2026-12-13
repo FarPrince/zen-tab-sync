@@ -96,6 +96,16 @@ and the session digests behind `in_sync` are cached by file mtime and size
 (`_FileCache`, thread-safe), since the window polls `get_state` every 4 s. `SYNC_FILES`
 lists exactly which files under the Zen profile directory get copied.
 
+**Settings travel beside the tabs, not inside `SYNC_FILES`.**
+`export_settings` / `plan_settings_import` handle mods, preferences and
+extension data under `latest/settings/`; the manifest's `settings` key is
+what says they belong to that export (1.x and 2.0 ignore it and may leave a
+stale folder behind). Preferences are merged by name, never copied as a file.
+Extension storage folders are named after a per-profile internal id, so an
+import carries `extensions.webextensions.uuids` entries over with them.
+Never add cookies, logins or `key4.db`; `SKIP_EXTENSIONS` keeps password
+managers and VPNs off the drive.
+
 **Safety checks live in the core functions, not the UI.** Both
 `do_export`/`do_import` independently call `is_zen_running()` and refuse to
 proceed if Zen is open (Zen periodically rewrites these files while

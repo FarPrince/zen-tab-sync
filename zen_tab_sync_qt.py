@@ -414,7 +414,9 @@ class Backend(QObject):
     def _finish(self, kind, result):
         cfg = self.core.load_config()
         n_files = len(result.get("restored") or result.get("copied") or [])
-        files = f"{n_files} file{'s' if n_files != 1 else ''}"
+        files = self.core.plural(n_files, "file")
+        if result["manifest"].get("settings") if kind == "export" else result.get("settings"):
+            files += " and your settings"
         if kind == "export":
             m = result["manifest"]
             side = _side(m.get("summary"))
@@ -440,7 +442,8 @@ class Backend(QObject):
             self.toast.emit(f"{what} {files}. {tail}", False, "undo")
         elif kind == "undo":
             self._phase = {}
-            self.toast.emit("Put back the tabs from before.", False, "")
+            what = "tabs and settings" if result.get("settings") else "tabs"
+            self.toast.emit(f"Put back the {what} from before.", False, "")
         self.phaseChanged.emit()
 
     def _decorate(self, st):
@@ -465,6 +468,7 @@ class Backend(QObject):
             drive["osLabel"] = m.get("os_label") or m.get("os", "?")
             drive["host"] = m.get("host", "?")
             drive["fromHere"] = bool(st.get("latest_from_here"))
+            drive["settings"] = st.get("import_settings", "")
             epoch = st.get("latest_epoch")
             ago = _ago(epoch, now)
             drive["whenShort"] = self.core.human_when(epoch, now)

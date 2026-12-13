@@ -22,6 +22,7 @@ import os
 import platform
 import re
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -51,7 +52,7 @@ SCRIPT_DIR = (
     else Path(__file__).resolve().parent
 )
 
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.1.0"
 
 
 def _resource_dir() -> Path:
@@ -430,6 +431,7 @@ _STAMPED_DIR = re.compile(r"^\d{8}-\d{6}(?:-|$)")
 
 DEFAULT_SETTINGS = {
     "keep_history": True,
+    "sync_settings": True,   # mods, preferences and extension settings
     "history_keep": 20,
     "open_zen_after_import": False,
     "theme": "system",       # system | light | dark
@@ -568,6 +570,351 @@ def open_zen():
 
 
 # ---------------------------------------------------------------------------
+# Settings: Zen mods, preferences and extension settings. Never cookies, saved
+# logins, history or the extensions themselves (Firefox Sync installs those).
+# In an export they sit in latest/settings/, described by its settings.json.
+# Only the latest export carries them: history/ stays tabs-only, since this is
+# far bigger than a session.
+# ---------------------------------------------------------------------------
+
+SETTINGS_DIR = "settings"
+SETTINGS_FILES = [  # copied whole
+    "zen-themes.json",
+    "zen-keyboard-shortcuts.json",
+    "customKeys.json",
+    "extension-settings.json",
+]
+SETTINGS_TREES = ["chrome"]  # mods, userChrome.css, userContent.css
+PREF_FILES = ["prefs.js", "user.js"]  # merged preference by preference
+SYNC_DB = "storage-sync-v2.sqlite"    # storage.sync, merged extension by extension
+EXT_PREFS = "extension-preferences.json"  # granted permissions, merged likewise
+UUIDS_PREF = "extensions.webextensions.uuids"
+BACKUPS_WITH_SETTINGS = 5
+
+# Password managers and VPNs keep sign-in tokens or vaults in their extension
+# storage, which must not land unencrypted on a shared drive. Override with
+# "extension_skip" (a list of add-on ids) in the config.
+SKIP_EXTENSIONS = [
+    "{446900e4-71c2-419f-a6a7-df9c091e268b}",          # Bitwarden
+    "{d634138d-c276-4fc8-924b-40a0ea21d284}",          # 1Password
+    "78272b6fa58f4a1abaac99321d503a20@proton.me",      # Proton Pass
+    "vpn@proton.ch",                                   # Proton VPN
+    "keepassxc-browser@keepassxc.org",
+    "support@lastpass.com",
+]
+
+# Preferences that describe this machine, this install or this account rather
+# than a choice the user made.
+SKIP_PREF_PREFIXES = (
+    "app.installation", "app.normandy.", "app.update.", "browser.backup.",
+    "browser.contextual-services.", "browser.download.", "browser.engagement.",
+    "browser.laterrun.", "browser.launcherProcess.", "browser.migration.",
+    "browser.newtabpage.activity-stream.impressionId", "browser.region.",
+    "browser.safebrowsing.provider.", "browser.sessionstore.upgradeBackup.",
+    "browser.shell.", "browser.startup.homepage_override.", "captchadetection.",
+    "datareporting.", "devtools.aboutdebugging.", "distribution.", "doh-rollout.",
+    "dom.push.", "extensions.blocklist.", "extensions.databaseSchema",
+    "extensions.getAddons.", "extensions.lastApp", "extensions.lastPlatformVersion",
+    "extensions.pendingOperations", "extensions.signatureCheckpoint",
+    "extensions.systemAddon", "gfx-shader-check.", "gfx.", "identity.fxaccounts.",
+    "idle.", "media.gmp", "media.hardware-video-decoding", "messaging-system.",
+    "nimbus.", "places.database.", "print.", "print_printer", "privacy.sanitize.",
+    "sanity-test.", "security.sandbox.", "services.", "storage.vacuum.",
+    "toolkit.profiles.", "toolkit.startup.", "toolkit.telemetry.", "ui.osk.", "widget.",
+)
+_PREF_LINE = re.compile(r'^user_pref\("((?:[^"\\]|\\.)*)",\s*(.*)\);\s*$')
+_PATH_VALUE = re.compile(r'^"(?:/|file:|[A-Za-z]:\\\\)|/home/|[A-Za-z]:\\\\\\\\Users')
+
+
+def skipped_extensions(config: dict) -> set:
+    value = get_os_config(config).get("extension_skip")
+    return set(value if isinstance(value, list) else SKIP_EXTENSIONS)
+
+
+def _long(path: Path) -> str:
+    """Extension storage nests deep enough to pass Windows' 260 characters."""
+    text = os.path.abspath(path)
+    if platform.system() != "Windows" or text.startswith("\\\\?\\"):
+        return text
+    return "\\\\?\\UNC\\" + text[2:] if text.startswith("\\\\") else "\\\\?\\" + text
+
+
+def _remove_path(path: Path):
+    if os.path.isdir(_long(path)):
+        shutil.rmtree(_long(path))
+    elif os.path.exists(_long(path)):
+        os.unlink(_long(path))
+
+
+def _replace_path(src: Path, dst: Path):
+    """Make [dst] a copy of [src], a file or a folder. A folder is copied
+    beside [dst] first and swapped in, so a failed copy leaves [dst] alone."""
+    if not os.path.isdir(_long(src)):
+        atomic_copy(Path(_long(src)), Path(_long(dst)))
+        return
+    os.makedirs(_long(dst.parent), exist_ok=True)
+    staged = dst.parent / f".{dst.name[:40]}.{os.getpid()}.tmp"
+    _remove_path(staged)
+    try:
+        # copyfile, not copy2: NTFS mounts refuse some of copy2's metadata
+        shutil.copytree(_long(src), _long(staged), copy_function=shutil.copyfile)
+        _remove_path(dst)
+        os.replace(_long(staged), _long(dst))
+    finally:
+        _remove_path(staged)
+
+
+def _pref_lines(path: Path) -> list:
+    try:
+        return path.read_text(encoding="utf-8", errors="surrogateescape").split("\n")
+    except FileNotFoundError:
+        return []
+
+
+def _read_prefs(path: Path) -> dict:
+    """{name: value as written in the file} from a prefs.js or user.js."""
+    matches = (_PREF_LINE.match(line) for line in _pref_lines(path))
+    return {m.group(1): m.group(2) for m in matches if m}
+
+
+def _write_prefs(path: Path, changes: dict, base: Path = None):
+    """Write [path]: [base]'s lines, if any, with [changes] applied. Lines that
+    aren't changed, comments included, stay as they are."""
+    lines = _pref_lines(base) if base else []
+    while lines and not lines[-1]:
+        lines.pop()
+    left = dict(changes)
+    for i, line in enumerate(lines):
+        m = _PREF_LINE.match(line)
+        if m and m.group(1) in changes:
+            lines[i] = f'user_pref("{m.group(1)}", {changes[m.group(1)]});'
+            left.pop(m.group(1), None)
+    lines += [f'user_pref("{name}", {value});' for name, value in left.items()]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(line + "\n" for line in lines), encoding="utf-8", errors="surrogateescape")
+
+
+def _portable_pref(name: str, value: str, skip: set) -> bool:
+    if name == UUIDS_PREF or name.startswith(SKIP_PREF_PREFIXES) or _PATH_VALUE.search(value):
+        return False
+    return not any(name.endswith("." + ext_id) for ext_id in skip)
+
+
+def _uuid_map(prefs: dict) -> dict:
+    try:
+        value = json.loads(json.loads(prefs[UUIDS_PREF]))
+        return value if isinstance(value, dict) else {}
+    except (KeyError, TypeError, ValueError):
+        return {}
+
+
+def _read_json(path: Path, default):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+    return value if isinstance(value, type(default)) else default
+
+
+def _safe_name(name) -> bool:
+    return isinstance(name, str) and name not in ("", ".", "..") and "/" not in name and "\\" not in name
+
+
+def _installed_extensions(profile_dir: Path):
+    """Ids of the add-ons installed in this profile, or None if unknown."""
+    addons = _read_json(profile_dir / "extensions.json", {}).get("addons")
+    if not isinstance(addons, list):
+        return None
+    return {a.get("id") for a in addons
+            if isinstance(a, dict) and a.get("type") == "extension" and a.get("location") == "app-profile"}
+
+
+def _storage_dirs(root: Path) -> dict:
+    """{extension uuid: its storage/default folders, one per container}."""
+    try:
+        names = os.listdir(_long(root / "storage" / "default"))
+    except OSError:
+        return {}
+    out = {}
+    for name in sorted(names):
+        if name.startswith("moz-extension+++"):
+            out.setdefault(name[len("moz-extension+++"):].split("^")[0], []).append(name)
+    return out
+
+
+def _private_copy(db: Path, folder: Path) -> Path:
+    """A copy of a SQLite file and its write-ahead log, safe to open: opening
+    the original would write to it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    copy = folder / db.name
+    for suffix in ("", "-wal"):
+        src = db.with_name(db.name + suffix)
+        if src.exists():
+            shutil.copyfile(src, copy.with_name(copy.name + suffix))
+    return copy
+
+
+def _finish_db(con):
+    con.commit()
+    con.execute("PRAGMA journal_mode=DELETE")  # one self-contained file
+    con.execute("VACUUM")  # deleted rows must not linger in free pages
+
+
+def _export_sync_db(src: Path, dst: Path, skip: set):
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = _private_copy(src, Path(tmp))
+        con = sqlite3.connect(copy)
+        try:
+            con.executemany("DELETE FROM storage_sync_data WHERE ext_id = ?", [(i,) for i in skip])
+            _finish_db(con)
+        finally:
+            con.close()
+        atomic_copy(copy, dst)
+
+
+def _merge_sync_db(dest: Path, src: Path, work: Path, skip: set) -> Path:
+    """The profile's storage.sync with the export's extensions laid over it."""
+    if not dest.exists():
+        return src
+    merged = _private_copy(dest, work / "db")
+    source = _private_copy(src, work / "db-src")
+    con, other = sqlite3.connect(merged), sqlite3.connect(source)
+    try:
+        rows = other.execute("SELECT ext_id, data, sync_change_counter FROM storage_sync_data").fetchall()
+        con.executemany(
+            "INSERT OR REPLACE INTO storage_sync_data (ext_id, data, sync_change_counter) VALUES (?, ?, ?)",
+            [r for r in rows if r[0] not in skip])
+        _finish_db(con)
+    finally:
+        con.close()
+        other.close()
+    return merged
+
+
+def export_settings(profile_dir: Path, dest: Path, skip: set) -> dict:
+    """Write this profile's mods, preferences and extension settings to [dest]."""
+    info = {"extensions": [], "uuids": {}, "prefs": 0, "mods": 0}
+    for rel in SETTINGS_FILES + SETTINGS_TREES:
+        if (profile_dir / rel).exists():
+            _replace_path(profile_dir / rel, dest / rel)
+    info["mods"] = len(_read_json(profile_dir / "zen-themes.json", {}))
+
+    names, uuids = set(), {}
+    for rel in PREF_FILES:
+        if not (profile_dir / rel).exists():
+            continue
+        prefs = _read_prefs(profile_dir / rel)
+        if rel == "prefs.js":
+            uuids = _uuid_map(prefs)
+        kept = {k: v for k, v in prefs.items() if _portable_pref(k, v, skip)}
+        _write_prefs(dest / rel, kept)
+        names.update(kept)
+    info["prefs"] = len(names)
+
+    installed = _installed_extensions(profile_dir)
+    storage = _storage_dirs(profile_dir)
+    for ext_id, uuid in uuids.items():
+        if (not _safe_name(ext_id) or not _safe_name(uuid) or ext_id in skip
+                or ext_id.endswith(("@mozilla.org", "@mozilla.com", "@search.mozilla.org"))
+                or (installed is not None and ext_id not in installed)):
+            continue
+        dirs = storage.get(uuid, [])
+        for name in dirs:
+            _replace_path(profile_dir / "storage" / "default" / name, dest / "storage" / "default" / name)
+        data = profile_dir / "browser-extension-data" / ext_id
+        if data.is_dir():
+            _replace_path(data, dest / "browser-extension-data" / ext_id)
+        if dirs:
+            info["uuids"][ext_id] = uuid
+        if dirs or data.is_dir():
+            info["extensions"].append(ext_id)
+
+    permissions = _read_json(profile_dir / EXT_PREFS, {})
+    if permissions:
+        atomic_write_text(dest / EXT_PREFS,
+                          json.dumps({k: v for k, v in permissions.items() if k not in skip}))
+    if (profile_dir / SYNC_DB).exists():
+        try:
+            _export_sync_db(profile_dir / SYNC_DB, dest / SYNC_DB, skip)
+        except sqlite3.Error as e:
+            raise RuntimeError(f"Can't read extension sync storage: {e}")
+
+    atomic_write_text(dest / "settings.json", json.dumps(info, indent=2))
+    return info
+
+
+def plan_settings_import(profile_dir: Path, src: Path, work: Path, skip: set) -> list:
+    """What importing [src] changes: [(path in the profile, what to put there
+    or None to delete it)]. Merged files are prepared in [work]; the profile is
+    only read."""
+    info = _read_json(src / "settings.json", {})
+    if not info:
+        return []
+    plan = [(rel, src / rel) for rel in SETTINGS_FILES + SETTINGS_TREES if (src / rel).exists()]
+
+    dest_prefs = _read_prefs(profile_dir / "prefs.js")
+    uuids = _uuid_map(dest_prefs)
+    new_uuids = dict(uuids)
+    src_uuids = info.get("uuids") or {}
+    here, there = _storage_dirs(profile_dir), _storage_dirs(src)
+    for ext_id in info.get("extensions") or []:
+        if not _safe_name(ext_id) or ext_id in skip:
+            continue
+        data = src / "browser-extension-data" / ext_id
+        if data.is_dir():
+            plan.append((f"browser-extension-data/{ext_id}", data))
+        uuid = src_uuids.get(ext_id)
+        if not _safe_name(uuid):
+            continue
+        # The storage folders are named after the other PC's internal id, so
+        # this profile takes that id over and drops its own folders.
+        new_uuids[ext_id] = uuid
+        incoming = there.get(uuid, [])
+        plan += [(f"storage/default/{n}", src / "storage" / "default" / n) for n in incoming]
+        stale = {n for u in (uuid, uuids.get(ext_id)) if _safe_name(u) for n in here.get(u, [])}
+        plan += [(f"storage/default/{n}", None) for n in sorted(stale - set(incoming))]
+
+    for rel in PREF_FILES:
+        changes = {k: v for k, v in _read_prefs(src / rel).items() if _portable_pref(k, v, skip)}
+        if rel == "prefs.js" and new_uuids != uuids:
+            changes[UUIDS_PREF] = json.dumps(json.dumps(new_uuids, separators=(",", ":")))
+        if changes:
+            _write_prefs(work / rel, changes, base=profile_dir / rel)
+            plan.append((rel, work / rel))
+
+    granted = {k: v for k, v in _read_json(src / EXT_PREFS, {}).items() if k not in skip}
+    if granted:
+        merged = {**_read_json(profile_dir / EXT_PREFS, {}), **granted}
+        atomic_write_text(work / EXT_PREFS, json.dumps(merged))
+        plan.append((EXT_PREFS, work / EXT_PREFS))
+
+    if (src / SYNC_DB).exists():
+        try:
+            plan.append((SYNC_DB, _merge_sync_db(profile_dir / SYNC_DB, src / SYNC_DB, work, skip)))
+        except sqlite3.Error as e:
+            raise RuntimeError(f"Can't merge extension sync storage: {e}")
+        plan += [(SYNC_DB + "-wal", None), (SYNC_DB + "-shm", None)]
+    return plan
+
+
+def _prune_backup_settings(profile_dir: Path):
+    """Old backups keep their tabs but give up their (large) settings copy."""
+    root = profile_dir / "zen_tab_sync_backups"
+    with_settings = sorted(
+        (d for d in root.iterdir() if _STAMPED_DIR.match(d.name) and (d / SETTINGS_DIR).is_dir()),
+        key=lambda d: d.name, reverse=True)
+    for d in with_settings[BACKUPS_WITH_SETTINGS:]:
+        info = _read_backup_info(d)
+        info.pop("settings_files", None)
+        info.pop("settings_absent", None)
+        try:
+            atomic_write_text(d / "backup.json", json.dumps(info, indent=2))
+            _remove_path(d / SETTINGS_DIR)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # Core operations (return dicts / raise RuntimeError — safe for both the
 # CLI and the GUI to call)
 # ---------------------------------------------------------------------------
@@ -615,6 +962,13 @@ def do_export(config: dict) -> dict:
     # then holds no export rather than new files under the old manifest,
     # which the other OS would import as a mismatched set.
     (latest_dir / "manifest.json").unlink(missing_ok=True)
+    settings_info = None
+    try:
+        _remove_path(latest_dir / SETTINGS_DIR)  # never leave an older export's behind
+        if get_setting(config, "sync_settings"):
+            settings_info = export_settings(profile_dir, latest_dir / SETTINGS_DIR, skipped_extensions(config))
+    except OSError as e:
+        raise RuntimeError(f"Couldn't export settings: {e}")
     copied, missing = [], []
     for rel in SYNC_FILES:
         src = profile_dir / rel
@@ -641,11 +995,14 @@ def do_export(config: dict) -> dict:
         "os_label": os_label(),
         "summary": read_summary(latest_dir),
     }
-    manifest_json = json.dumps(manifest, indent=2)
-    atomic_write_text(latest_dir / "manifest.json", manifest_json)
+    if settings_info:
+        manifest["settings"] = {"mods": settings_info["mods"], "prefs": settings_info["prefs"],
+                                "extensions": len(settings_info["extensions"])}
+    atomic_write_text(latest_dir / "manifest.json", json.dumps(manifest, indent=2))
     pruned = []
     if keep_history:
-        atomic_write_text(history_dir / "manifest.json", manifest_json)
+        tabs_only = {k: v for k, v in manifest.items() if k != "settings"}  # history holds no settings
+        atomic_write_text(history_dir / "manifest.json", json.dumps(tabs_only, indent=2))
         pruned = prune_history(sync_dir, int(get_setting(config, "history_keep")))
     return {"copied": copied, "missing": missing, "manifest": manifest, "pruned": pruned}
 
@@ -659,50 +1016,72 @@ def _new_backup_dir(profile_dir: Path) -> Path:
     return d
 
 
-def _restore_into_profile(config: dict, src_dir: Path, files: list, reason: str, source: dict,
-                          remove: list = ()) -> dict:
-    """Copy [files] from [src_dir] over the Zen profile, after backing up
-    what's there now. [remove] lists profile files to delete (backed up too),
-    so undoing an import also takes away files the import had added."""
+def _backup_path(backup_dir: Path, rel: str) -> Path:
+    """Where a backup keeps [rel]. 1.x and 2.0 restore whatever "files" and
+    "absent_before" list and can't handle folders, so settings are kept apart."""
+    return backup_dir / rel if rel in SYNC_FILES else backup_dir / SETTINGS_DIR / rel
+
+
+def _restore_into_profile(config: dict, reason: str, source: dict, make_plan) -> dict:
+    """Change the Zen profile after backing up what's there now. [make_plan] is
+    called with the profile and a scratch folder and returns [(path in the
+    profile, what to put there or None to delete it)]. Paths that didn't exist
+    are recorded too, so undoing an import takes away what it added."""
     _refuse_if_zen_running()
     profile_dir = find_profile_dir(config)
     backup_dir = _new_backup_dir(profile_dir)
     summary_before = read_summary(profile_dir)
 
-    to_copy = [rel for rel in files if (src_dir / rel).exists()]
-    to_remove = [rel for rel in remove if rel not in to_copy and (profile_dir / rel).exists()]
+    with tempfile.TemporaryDirectory() as work:
+        # Back up everything and record it before the profile is touched, so a
+        # failure partway can still be undone exactly from this backup.
+        try:
+            plan = make_plan(profile_dir, Path(work))
+            saved, absent = [], []
+            for rel, src in plan:
+                if os.path.exists(_long(profile_dir / rel)):
+                    _replace_path(profile_dir / rel, _backup_path(backup_dir, rel))
+                    saved.append(rel)
+                elif src is not None:
+                    absent.append(rel)
+        except OSError as e:
+            raise RuntimeError(f"Couldn't back up what's there now, so nothing was changed: {e}")
+        info = {
+            "created_at": backup_dir.name[:15],
+            "created_epoch": time.time(),
+            "reason": reason,
+            "source": source,
+            "files": [r for r in saved if r in SYNC_FILES],
+            "absent_before": [r for r in absent if r in SYNC_FILES],
+            "summary": summary_before,
+            "app_version": APP_VERSION,
+        }
+        settings = [r for r, _src in plan if r not in SYNC_FILES]
+        if settings:
+            info["settings_files"] = [r for r in saved if r not in SYNC_FILES]
+            info["settings_absent"] = [r for r in absent if r not in SYNC_FILES]
+        if saved or absent:
+            atomic_write_text(backup_dir / "backup.json", json.dumps(info, indent=2))
 
-    # Back up everything and record it before the profile is touched, so a
-    # failure partway can still be undone exactly from this backup.
-    backed_up, absent_before = [], []
-    for rel in to_copy + to_remove:
-        dst = profile_dir / rel
-        if dst.exists():
-            atomic_copy(dst, backup_dir / rel)
-            backed_up.append(rel)
-        else:
-            absent_before.append(rel)
-    info = {
-        "created_at": backup_dir.name[:15],
-        "created_epoch": time.time(),
-        "reason": reason,
-        "source": source,
-        "files": backed_up,
-        "absent_before": absent_before,
-        "summary": summary_before,
-        "app_version": APP_VERSION,
-    }
-    if backed_up or absent_before:
-        atomic_write_text(backup_dir / "backup.json", json.dumps(info, indent=2))
+        try:
+            for rel, src in plan:
+                if src is None:
+                    _remove_path(profile_dir / rel)
+                else:
+                    _replace_path(src, profile_dir / rel)
+        except OSError as e:
+            raise RuntimeError(f"Couldn't finish copying ({e}). Restore the newest backup in History "
+                               "to put back what was there.")
+    if settings:
+        _prune_backup_settings(profile_dir)
+    return {"restored": [r for r, src in plan if src is not None and r in SYNC_FILES],
+            "removed": [r for r, src in plan if src is None and r in SYNC_FILES and r in saved],
+            "backup_dir": str(backup_dir),
+            "settings": sum(1 for r, src in plan if src is not None and r not in SYNC_FILES)}
 
-    restored, removed = [], []
-    for rel in to_copy:
-        atomic_copy(src_dir / rel, profile_dir / rel)
-        restored.append(rel)
-    for rel in to_remove:
-        (profile_dir / rel).unlink()
-        removed.append(rel)
-    return {"restored": restored, "removed": removed, "backup_dir": str(backup_dir)}
+
+def _session_plan(folder: Path, files: list) -> list:
+    return [(rel, folder / rel) for rel in files if (folder / rel).exists()]
 
 
 def _read_manifest(folder: Path) -> dict:
@@ -726,7 +1105,14 @@ def do_import(config: dict) -> dict:
     latest_dir = sync_dir / "latest"
     manifest = _read_manifest(latest_dir)
     source = {k: manifest.get(k) for k in ("exported_at", "host", "os", "os_label")}
-    result = _restore_into_profile(config, latest_dir, manifest["files"], "import", source)
+
+    def make_plan(profile_dir, work):
+        plan = _session_plan(latest_dir, manifest["files"])
+        if _settings_to_import(config, manifest):
+            plan += plan_settings_import(profile_dir, latest_dir / SETTINGS_DIR, work, skipped_extensions(config))
+        return plan
+
+    result = _restore_into_profile(config, "import", source, make_plan)
     result["manifest"] = manifest
     return result
 
@@ -740,7 +1126,8 @@ def restore_export(config: dict, name: str) -> dict:
     folder = sync_dir / "history" / name
     manifest = _read_manifest(folder)
     source = {k: manifest.get(k) for k in ("exported_at", "host", "os", "os_label")}
-    return _restore_into_profile(config, folder, manifest["files"], "restore-export", source)
+    return _restore_into_profile(config, "restore-export", source,
+                                 lambda _profile, _work: _session_plan(folder, manifest["files"]))
 
 
 def restore_backup(config: dict, name: str) -> dict:
@@ -752,17 +1139,16 @@ def restore_backup(config: dict, name: str) -> dict:
     if not folder.is_dir():
         raise RuntimeError(f"Backup {name} no longer exists.")
     info = _read_backup_info(folder)
-    files = [rel for rel in SYNC_FILES if (folder / rel).exists()]
-    return _restore_into_profile(config, folder, files, "restore-backup", {"backup": name},
-                                 remove=info.get("absent_before", []))
+    saved = [rel for rel in SYNC_FILES if (folder / rel).exists()] + info.get("settings_files", [])
+    absent = info.get("absent_before", []) + info.get("settings_absent", [])
+    plan = [(rel, _backup_path(folder, rel) if rel in saved else None)
+            for rel in saved + [r for r in absent if r not in saved]
+            if isinstance(rel, str) and not Path(rel).is_absolute() and ".." not in Path(rel).parts]
+    return _restore_into_profile(config, "restore-backup", {"backup": name}, lambda _profile, _work: plan)
 
 
 def _read_backup_info(folder: Path) -> dict:
-    try:
-        info = json.loads((folder / "backup.json").read_text())
-        return info if isinstance(info, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    return _read_json(folder / "backup.json", {})
 
 
 def list_exports(config: dict) -> list:
@@ -816,6 +1202,11 @@ def summarize_folder(folder: Path):
     return read_summary(Path(folder))
 
 
+def _settings_to_import(config: dict, manifest) -> dict:
+    """Counts of the settings an import of [manifest] brings, or None."""
+    return (manifest or {}).get("settings") if get_setting(config, "sync_settings") else None
+
+
 def get_state(config: dict) -> dict:
     state = {"os": platform.system(), "os_label": os_label(), "zen_running": is_zen_running()}
 
@@ -848,6 +1239,8 @@ def get_state(config: dict) -> dict:
         except (json.JSONDecodeError, OSError):
             manifest = None
     state["latest_export"] = manifest
+    settings = _settings_to_import(config, manifest)
+    state["import_settings"] = settings_text(settings) if settings else ""
     state["summary"] = read_summary(sync_dir / "latest") if manifest else None
     state["latest_epoch"] = (manifest.get("exported_epoch") or parse_stamp(manifest.get("exported_at"))) if manifest else None
 
@@ -886,6 +1279,16 @@ def get_state(config: dict) -> dict:
 # CLI printing (for --cli headless use)
 # ---------------------------------------------------------------------------
 
+def plural(value: int, word: str) -> str:
+    return f"{value} {word}" + ("" if value == 1 else "s")
+
+
+def settings_text(counts: dict) -> str:
+    """"3 mods, 120 preferences, settings of 8 extensions"."""
+    return (f"{plural(counts.get('mods', 0), 'mod')}, {plural(counts.get('prefs', 0), 'preference')}, "
+            f"settings of {plural(counts.get('extensions', 0), 'extension')}")
+
+
 def _print_state_cli(state: dict):
     print(f"OS: {state['os']}   Zen running: {'yes' if state['zen_running'] else 'no'}")
     print(f"Profile: {state['profile_dir'] or ('(not found: ' + str(state['profile_dir_error']) + ')')}")
@@ -913,9 +1316,13 @@ def run_cli(action: str):
                 print(f"  (not found, skipped: {', '.join(result['missing'])})")
             if result["pruned"]:
                 print(f"  (removed {len(result['pruned'])} old export(s) from history)")
+            if result["manifest"].get("settings"):
+                print("  with " + settings_text(result["manifest"]["settings"]))
         elif action == "import":
             result = do_import(config)
             print(f"Imported {len(result['restored'])} file(s). Backup at {result['backup_dir']}")
+            if result["settings"]:
+                print("  with " + settings_text(result["manifest"]["settings"]))
             print("Now launch Zen normally.")
         _print_state_cli(get_state(config))
     except RuntimeError as e:

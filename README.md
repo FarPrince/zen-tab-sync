@@ -12,8 +12,37 @@ and friends) rather than reopening a list of URLs, so pinned tabs, nested
 folders, and workspace names/icons come back exactly as they were — nothing
 is reconstructed.
 
-Not synced: cookies, saved logins, history, extensions. Only tab/workspace
-state moves.
+It also carries your mods and settings (see below). Not synced: cookies, saved
+logins, history, and the extensions themselves. Firefox Sync can install the
+extensions and carry bookmarks, history and passwords.
+
+## Mods, settings and extension settings
+
+Export writes these to `latest/settings/`, and Import on the other OS puts
+them in place. Turn it off with **Sync mods and settings** in Settings (each
+OS has its own switch).
+
+- **Zen mods and looks:** `zen-themes.json`, the `chrome/` folder (mods,
+  `userChrome.css`, `userContent.css`) and keyboard shortcuts.
+- **Preferences:** `prefs.js` and `user.js`, merged one preference at a time.
+  Anything that belongs to the machine or account stays put (file paths,
+  updates, printing, graphics, telemetry, Sync sign-in). A preference you
+  reset to its default on one OS is not reset on the other.
+- **Extension settings:** each installed extension's stored data and granted
+  permissions. An extension has to be installed on the other OS to use them
+  (install it, or let Firefox Sync do it).
+
+**Password managers and VPNs are left out** (Bitwarden, 1Password, Proton
+Pass, Proton VPN, KeePassXC, LastPass), since their storage holds vaults and
+sign-in tokens. To choose your own list, set `"extension_skip"` (add-on ids,
+from `about:support`) under your OS in `zen_tab_sync_config.json`. The rest
+is **not encrypted**, and an extension may keep a token or personal data in
+its settings, so treat the sync folder as private.
+
+Only the latest export holds settings: History restores tabs only. Before an
+import, what it replaces is backed up with the tabs, so Undo reverses both;
+the newest 5 backups keep their settings. Keep Zen at the same version on
+both OSes.
 
 ## Requirements
 
@@ -98,8 +127,8 @@ New manifest and config keys are extras that 1.x ignores. Two differences:
   them clobbering each other. You never have to think about this; the
   Settings panel just shows "this OS's" values.
 - The Zen *profile* itself (cookies, history, the actual browser install)
-  stays local to each OS as before — only this program and the small
-  tab/workspace snapshots it writes live on the shared drive.
+  stays local to each OS as before — only this program and the snapshots it
+  writes (tabs, mods and settings) live on the shared drive.
 
 To set it up this way: move this whole folder onto the Data drive (e.g.
 `/mnt/Data/Zen Tab Sync` on Fedora, which shows up as
