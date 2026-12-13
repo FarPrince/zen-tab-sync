@@ -104,7 +104,8 @@ stale folder behind). Preferences are merged by name, never copied as a file.
 Extension storage folders are named after a per-profile internal id, so an
 import carries `extensions.webextensions.uuids` entries over with them.
 Never add cookies, logins or `key4.db`; `SKIP_EXTENSIONS` keeps password
-managers and VPNs off the drive.
+managers and VPNs off the drive. `zen_tab_sync_state.json` in the profile
+records which export's settings Zen there holds, so `in_sync` covers them.
 
 **Safety checks live in the core functions, not the UI.** Both
 `do_export`/`do_import` independently call `is_zen_running()` and refuse to

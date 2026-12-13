@@ -38,11 +38,13 @@ Window {
         if (p === "history") Backend.loadHistory()
     }
 
-    // Confirmation dialog, shared by import and restore: confirm({icon, headline, text, items, ok, okIcon, onOk})
+    // Confirmation dialog, shared by import and restore: confirm({icon, headline, text, items, option, ok, okIcon, onOk}).
+    // [option] adds a switch, off at first; onOk gets whether it was turned on.
     property var pendingOk: null
     function confirm(o) {
         dlg.icon = o.icon; dlg.headline = o.headline; dlg.okText = o.ok; dlg.okIcon = o.okIcon || ""
         dlgText.text = o.text; dlgItems.model = o.items || []
+        dlgOptionText.text = o.option || ""; dlgSwitch.checked = false
         pendingOk = o.onOk
         dlg.open()
     }
@@ -182,7 +184,7 @@ Window {
         id: dlg
         objectName: "confirmDialog"
         parent: Overlay.overlay
-        onAccepted: if (win.pendingOk) win.pendingOk()
+        onAccepted: if (win.pendingOk) win.pendingOk(dlgSwitch.checked)
         Text {
             id: dlgText
             width: parent.width
@@ -206,6 +208,26 @@ Window {
                     font.pixelSize: 14
                     lineHeight: 1.15
                 }
+            }
+        }
+        Row {
+            visible: dlgOptionText.text !== ""
+            width: parent.width
+            spacing: 12
+            Text {
+                id: dlgOptionText
+                width: parent.width - dlgSwitch.width - 12
+                wrapMode: Text.Wrap
+                color: Theme.scheme.fgSurface
+                font.pixelSize: 14
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            MSwitch {
+                id: dlgSwitch
+                objectName: "confirmOption"
+                anchors.verticalCenter: parent.verticalCenter
+                onToggled: (on) => checked = on
+                Accessible.name: dlgOptionText.text
             }
         }
     }

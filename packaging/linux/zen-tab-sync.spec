@@ -1,5 +1,5 @@
 Name:           zen-tab-sync
-Version:        2.1.0
+Version:        2.1.1
 Release:        1%{?dist}
 Summary:        Sync Zen browser tabs and workspaces between Fedora and Windows
 
@@ -76,6 +76,14 @@ chmod 755 %{buildroot}%{_bindir}/zen-tab-sync
 /usr/bin/update-desktop-database %{_datadir}/applications &>/dev/null || :
 
 %changelog
+* Sun Dec 13 2026 FarPrince <128195764+FarPrince@users.noreply.github.com> - 2.1.1-1
+- History restores a backup's tabs alone unless asked for its settings too.
+- Keep skipped extensions' synced data off the drive, and keep Firefox Sync
+  from overwriting imported extension settings.
+- Merge extension overrides (new tab, search) instead of replacing them.
+- Linked or versioned chrome/ folders are copied over, never deleted.
+- A settings error no longer stops the tabs from exporting.
+
 * Sun Dec 13 2026 FarPrince <128195764+FarPrince@users.noreply.github.com> - 2.1.0-1
 - Sync Zen mods, preferences and extension settings
 

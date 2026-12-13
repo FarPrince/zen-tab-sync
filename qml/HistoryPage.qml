@@ -34,7 +34,7 @@ PageScroll {
         const s = it.summary
         if (!s) return "Counting tabs…"
         const base = n(s.tabs, "tab") + " · " + (showExports ? s.pinned + " pinned · " : "") + n(s.workspaces, "workspace")
-        return showExports ? base : base + " · zen_tab_sync_backups"
+        return showExports ? base : base + (it.has_settings ? " · with settings" : "") + " · zen_tab_sync_backups"
     }
     function restore(it) {
         const s = it.summary
@@ -47,8 +47,9 @@ PageScroll {
         p.app.confirm({ icon: Icons.restore, headline: "Restore this set of tabs?",
                         text: "Zen here gets " + what + ".",
                         items: [{ icon: Icons.archive, text: "The tabs in Zen right now are backed up first." }],
+                        option: !exp && it.has_settings ? "Also put back the mods and settings from then" : "",
                         ok: "Restore", okIcon: Icons.restore,
-                        onOk: () => exp ? Backend.restoreExport(name) : Backend.restoreBackup(name) })
+                        onOk: (withSettings) => exp ? Backend.restoreExport(name) : Backend.restoreBackup(name, withSettings) })
     }
     // the export that's in sync/latest: same stamp, host and OS as latest/manifest.json
     function isLatest(it) {

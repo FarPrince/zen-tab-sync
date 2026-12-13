@@ -52,7 +52,7 @@ SCRIPT_DIR = (
     else Path(__file__).resolve().parent
 )
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 
 
 def _resource_dir() -> Path:
@@ -582,8 +582,9 @@ SETTINGS_FILES = [  # copied whole
     "zen-themes.json",
     "zen-keyboard-shortcuts.json",
     "customKeys.json",
-    "extension-settings.json",
 ]
+OVERRIDES = "extension-settings.json"  # new tab, search… merged extension by extension
+STATE_FILE = "zen_tab_sync_state.json"  # in the profile: whose settings Zen holds
 SETTINGS_TREES = ["chrome"]  # mods, userChrome.css, userContent.css
 PREF_FILES = ["prefs.js", "user.js"]  # merged preference by preference
 SYNC_DB = "storage-sync-v2.sqlite"    # storage.sync, merged extension by extension
@@ -640,24 +641,47 @@ def _long(path: Path) -> str:
 
 
 def _remove_path(path: Path):
-    if os.path.isdir(_long(path)):
-        shutil.rmtree(_long(path))
-    elif os.path.exists(_long(path)):
+    if os.path.islink(_long(path)) or os.path.isfile(_long(path)):
         os.unlink(_long(path))
+    elif os.path.isdir(_long(path)):
+        shutil.rmtree(_long(path))
+
+
+def _not_copied(folder: str, names: list) -> list:
+    """For copytree: version control, and links that point at nothing."""
+    return [n for n in names if n == ".git" or not os.path.exists(os.path.join(folder, n))]
+
+
+def _kept_elsewhere(folder: str) -> bool:
+    """Is this folder a link, under git, or holding links (dotfiles)?"""
+    if os.path.islink(folder) or getattr(os.path, "isjunction", lambda _: False)(folder):
+        return True
+    try:
+        with os.scandir(folder) as entries:
+            return any(e.name == ".git" or e.is_symlink() for e in entries)
+    except OSError:
+        return False
 
 
 def _replace_path(src: Path, dst: Path):
     """Make [dst] a copy of [src], a file or a folder. A folder is copied
-    beside [dst] first and swapped in, so a failed copy leaves [dst] alone."""
+    beside [dst] first and swapped in, so a failed copy leaves [dst] alone. A
+    linked file keeps its link, and a linked or versioned folder is only copied
+    over: nothing in it is deleted."""
     if not os.path.isdir(_long(src)):
-        atomic_copy(Path(_long(src)), Path(_long(dst)))
+        target = os.path.realpath(dst) if os.path.islink(_long(dst)) else _long(dst)
+        atomic_copy(Path(_long(src)), Path(target))
+        return
+    # copyfile, not copy2: NTFS mounts refuse some of copy2's metadata
+    how = {"copy_function": shutil.copyfile, "ignore": _not_copied}
+    if _kept_elsewhere(_long(dst)):
+        shutil.copytree(_long(src), _long(dst), dirs_exist_ok=True, **how)
         return
     os.makedirs(_long(dst.parent), exist_ok=True)
     staged = dst.parent / f".{dst.name[:40]}.{os.getpid()}.tmp"
     _remove_path(staged)
     try:
-        # copyfile, not copy2: NTFS mounts refuse some of copy2's metadata
-        shutil.copytree(_long(src), _long(staged), copy_function=shutil.copyfile)
+        shutil.copytree(_long(src), _long(staged), **how)
         _remove_path(dst)
         os.replace(_long(staged), _long(dst))
     finally:
@@ -742,6 +766,49 @@ def _storage_dirs(root: Path) -> dict:
     return out
 
 
+def _override_entries(overrides: dict):
+    """(kind, name, entry) for each setting in an extension-settings.json."""
+    for kind, names in overrides.items():
+        if isinstance(names, dict):
+            for name, entry in names.items():
+                if isinstance(entry, dict) and isinstance(entry.get("precedenceList"), list):
+                    yield kind, name, entry
+
+
+def _overrides_of(overrides: dict, ids) -> dict:
+    """Only what the extensions in [ids] set."""
+    out = {}
+    for kind, name, entry in _override_entries(overrides):
+        items = [i for i in entry["precedenceList"] if isinstance(i, dict) and i.get("id") in ids]
+        if items:
+            out.setdefault(kind, {})[name] = {**entry, "precedenceList": items}
+    if out and "version" in overrides:
+        out["version"] = overrides["version"]
+    return out
+
+
+def _merge_overrides(dest: dict, incoming: dict) -> dict:
+    """[dest] with each incoming extension's entry put in place of its own.
+    Other extensions' entries stay, newest first as Zen keeps them."""
+    out = json.loads(json.dumps(dest))
+    if "version" in incoming:
+        out.setdefault("version", incoming["version"])
+    for kind, name, entry in _override_entries(incoming):
+        target = out.setdefault(kind, {}).setdefault(name, {**entry, "precedenceList": []})
+        ids = {i.get("id") for i in entry["precedenceList"]}
+        items = [i for i in target.get("precedenceList", []) if i.get("id") not in ids]
+        target["precedenceList"] = sorted(items + entry["precedenceList"],
+                                          key=lambda i: i.get("installDate", 0), reverse=True)
+    return out
+
+
+def _repoint(text: str, remap: dict) -> str:
+    """moz-extension:// links, moved to the ids extensions have here."""
+    for old, new in remap.items():
+        text = text.replace(f"moz-extension://{old}", f"moz-extension://{new}")
+    return text
+
+
 def _private_copy(db: Path, folder: Path) -> Path:
     """A copy of a SQLite file and its write-ahead log, safe to open: opening
     the original would write to it."""
@@ -765,7 +832,13 @@ def _export_sync_db(src: Path, dst: Path, skip: set):
         copy = _private_copy(src, Path(tmp))
         con = sqlite3.connect(copy)
         try:
+            # The mirror is Firefox Sync's copy of the same data (skipped
+            # extensions included) and meta its bookkeeping: neither travels.
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            for table in tables & {"storage_sync_mirror", "meta"}:
+                con.execute(f"DELETE FROM {table}")
             con.executemany("DELETE FROM storage_sync_data WHERE ext_id = ?", [(i,) for i in skip])
+            con.execute("UPDATE storage_sync_data SET sync_change_counter = 1")
             _finish_db(con)
         finally:
             con.close()
@@ -780,9 +853,11 @@ def _merge_sync_db(dest: Path, src: Path, work: Path, skip: set) -> Path:
     source = _private_copy(src, work / "db-src")
     con, other = sqlite3.connect(merged), sqlite3.connect(source)
     try:
-        rows = other.execute("SELECT ext_id, data, sync_change_counter FROM storage_sync_data").fetchall()
+        rows = other.execute("SELECT ext_id, data FROM storage_sync_data").fetchall()
+        # A change counter above 0 makes Firefox Sync upload these rather
+        # than overwrite them with what it last saw.
         con.executemany(
-            "INSERT OR REPLACE INTO storage_sync_data (ext_id, data, sync_change_counter) VALUES (?, ?, ?)",
+            "INSERT OR REPLACE INTO storage_sync_data (ext_id, data, sync_change_counter) VALUES (?, ?, 1)",
             [r for r in rows if r[0] not in skip])
         _finish_db(con)
     finally:
@@ -793,7 +868,7 @@ def _merge_sync_db(dest: Path, src: Path, work: Path, skip: set) -> Path:
 
 def export_settings(profile_dir: Path, dest: Path, skip: set) -> dict:
     """Write this profile's mods, preferences and extension settings to [dest]."""
-    info = {"extensions": [], "uuids": {}, "prefs": 0, "mods": 0}
+    info = {"extensions": [], "uuids": {}, "travel": {}, "prefs": 0, "mods": 0}
     for rel in SETTINGS_FILES + SETTINGS_TREES:
         if (profile_dir / rel).exists():
             _replace_path(profile_dir / rel, dest / rel)
@@ -818,6 +893,7 @@ def export_settings(profile_dir: Path, dest: Path, skip: set) -> dict:
                 or ext_id.endswith(("@mozilla.org", "@mozilla.com", "@search.mozilla.org"))
                 or (installed is not None and ext_id not in installed)):
             continue
+        info["travel"][ext_id] = uuid
         dirs = storage.get(uuid, [])
         for name in dirs:
             _replace_path(profile_dir / "storage" / "default" / name, dest / "storage" / "default" / name)
@@ -829,6 +905,9 @@ def export_settings(profile_dir: Path, dest: Path, skip: set) -> dict:
         if dirs or data.is_dir():
             info["extensions"].append(ext_id)
 
+    overrides = _overrides_of(_read_json(profile_dir / OVERRIDES, {}), info["travel"])
+    if overrides:
+        atomic_write_text(dest / OVERRIDES, json.dumps(overrides))
     permissions = _read_json(profile_dir / EXT_PREFS, {})
     if permissions:
         atomic_write_text(dest / EXT_PREFS,
@@ -849,7 +928,8 @@ def plan_settings_import(profile_dir: Path, src: Path, work: Path, skip: set) ->
     only read."""
     info = _read_json(src / "settings.json", {})
     if not info:
-        return []
+        raise RuntimeError("The settings on the drive are missing or damaged, so nothing was changed. Export "
+                           "again on the other PC, or turn off Sync mods and settings to import tabs only.")
     plan = [(rel, src / rel) for rel in SETTINGS_FILES + SETTINGS_TREES if (src / rel).exists()]
 
     dest_prefs = _read_prefs(profile_dir / "prefs.js")
@@ -874,8 +954,24 @@ def plan_settings_import(profile_dir: Path, src: Path, work: Path, skip: set) ->
         stale = {n for u in (uuid, uuids.get(ext_id)) if _safe_name(u) for n in here.get(u, [])}
         plan += [(f"storage/default/{n}", None) for n in sorted(stale - set(incoming))]
 
+    # Extensions with no data to bring: keep the id they have here, or take
+    # the other PC's if they have none, and repoint its links to match.
+    travel = {i: u for i, u in (info.get("travel") or src_uuids).items()
+              if _safe_name(i) and _safe_name(u) and i not in skip}
+    for ext_id, uuid in travel.items():
+        new_uuids.setdefault(ext_id, uuid)
+    remap = {u: new_uuids[i] for i, u in travel.items() if new_uuids[i] != u}
+
+    incoming_overrides = _overrides_of(_read_json(src / OVERRIDES, {}), set(travel))
+    if incoming_overrides:
+        incoming_overrides = json.loads(_repoint(json.dumps(incoming_overrides), remap))
+        merged = _merge_overrides(_read_json(profile_dir / OVERRIDES, {}), incoming_overrides)
+        atomic_write_text(work / OVERRIDES, json.dumps(merged))
+        plan.append((OVERRIDES, work / OVERRIDES))
+
     for rel in PREF_FILES:
-        changes = {k: v for k, v in _read_prefs(src / rel).items() if _portable_pref(k, v, skip)}
+        changes = {k: _repoint(v, remap) for k, v in _read_prefs(src / rel).items()
+                   if _portable_pref(k, v, skip)}
         if rel == "prefs.js" and new_uuids != uuids:
             changes[UUIDS_PREF] = json.dumps(json.dumps(new_uuids, separators=(",", ":")))
         if changes:
@@ -945,6 +1041,25 @@ def prune_history(sync_dir: Path, keep: int) -> list:
     return removed
 
 
+def _short_error(e: Exception) -> str:
+    """One line of an error: copytree's lists every file that failed."""
+    if isinstance(e, shutil.Error) and e.args and e.args[0]:
+        src, _dst, why = e.args[0][0]
+        return f"{src}: {why}"
+    return str(e)
+
+
+def _note_settings(profile_dir: Path, epoch):
+    """Remember which export's settings Zen here holds (None: no longer known)."""
+    try:
+        if epoch is None:
+            (profile_dir / STATE_FILE).unlink(missing_ok=True)
+        else:
+            atomic_write_text(profile_dir / STATE_FILE, json.dumps({"settings_export": epoch}))
+    except OSError:
+        pass  # only the window's "matches the drive" depends on it
+
+
 def do_export(config: dict) -> dict:
     _refuse_if_zen_running()
 
@@ -962,13 +1077,14 @@ def do_export(config: dict) -> dict:
     # then holds no export rather than new files under the old manifest,
     # which the other OS would import as a mismatched set.
     (latest_dir / "manifest.json").unlink(missing_ok=True)
-    settings_info = None
+    settings_info, settings_error = None, None
     try:
         _remove_path(latest_dir / SETTINGS_DIR)  # never leave an older export's behind
         if get_setting(config, "sync_settings"):
             settings_info = export_settings(profile_dir, latest_dir / SETTINGS_DIR, skipped_extensions(config))
-    except OSError as e:
-        raise RuntimeError(f"Couldn't export settings: {e}")
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as e:
+        settings_error = _short_error(e)  # the tabs still go
+        shutil.rmtree(_long(latest_dir / SETTINGS_DIR), ignore_errors=True)
     copied, missing = [], []
     for rel in SYNC_FILES:
         src = profile_dir / rel
@@ -1004,7 +1120,10 @@ def do_export(config: dict) -> dict:
         tabs_only = {k: v for k, v in manifest.items() if k != "settings"}  # history holds no settings
         atomic_write_text(history_dir / "manifest.json", json.dumps(tabs_only, indent=2))
         pruned = prune_history(sync_dir, int(get_setting(config, "history_keep")))
-    return {"copied": copied, "missing": missing, "manifest": manifest, "pruned": pruned}
+    if settings_info:
+        _note_settings(profile_dir, manifest["exported_epoch"])
+    return {"copied": copied, "missing": missing, "manifest": manifest, "pruned": pruned,
+            "settings_error": settings_error}
 
 
 def _new_backup_dir(profile_dir: Path) -> Path:
@@ -1044,8 +1163,11 @@ def _restore_into_profile(config: dict, reason: str, source: dict, make_plan) ->
                     saved.append(rel)
                 elif src is not None:
                     absent.append(rel)
-        except OSError as e:
-            raise RuntimeError(f"Couldn't back up what's there now, so nothing was changed: {e}")
+        except BaseException as e:
+            shutil.rmtree(_long(backup_dir), ignore_errors=True)  # nothing to restore from it
+            if isinstance(e, OSError):
+                raise RuntimeError(f"Couldn't back up what's there now, so nothing was changed: {_short_error(e)}")
+            raise
         info = {
             "created_at": backup_dir.name[:15],
             "created_epoch": time.time(),
@@ -1113,6 +1235,8 @@ def do_import(config: dict) -> dict:
         return plan
 
     result = _restore_into_profile(config, "import", source, make_plan)
+    if _settings_to_import(config, manifest):
+        _note_settings(find_profile_dir(config), manifest.get("exported_epoch"))
     result["manifest"] = manifest
     return result
 
@@ -1130,8 +1254,9 @@ def restore_export(config: dict, name: str) -> dict:
                                  lambda _profile, _work: _session_plan(folder, manifest["files"]))
 
 
-def restore_backup(config: dict, name: str) -> dict:
-    """Put a backup from zen_tab_sync_backups back into Zen (backing up first)."""
+def restore_backup(config: dict, name: str, with_settings: bool = True) -> dict:
+    """Put a backup from zen_tab_sync_backups back into Zen (backing up first).
+    Undo takes everything back; History can ask for the tabs alone."""
     profile_dir = find_profile_dir(config)
     if not _STAMPED_DIR.match(name) or "/" in name or "\\" in name:
         raise RuntimeError(f"Not a backup: {name}")
@@ -1139,12 +1264,18 @@ def restore_backup(config: dict, name: str) -> dict:
     if not folder.is_dir():
         raise RuntimeError(f"Backup {name} no longer exists.")
     info = _read_backup_info(folder)
-    saved = [rel for rel in SYNC_FILES if (folder / rel).exists()] + info.get("settings_files", [])
-    absent = info.get("absent_before", []) + info.get("settings_absent", [])
+    settings = info.get("settings_files", []), info.get("settings_absent", [])
+    if not with_settings:
+        settings = [], []
+    saved = [rel for rel in SYNC_FILES if (folder / rel).exists()] + settings[0]
+    absent = info.get("absent_before", []) + settings[1]
     plan = [(rel, _backup_path(folder, rel) if rel in saved else None)
             for rel in saved + [r for r in absent if r not in saved]
             if isinstance(rel, str) and not Path(rel).is_absolute() and ".." not in Path(rel).parts]
-    return _restore_into_profile(config, "restore-backup", {"backup": name}, lambda _profile, _work: plan)
+    result = _restore_into_profile(config, "restore-backup", {"backup": name}, lambda _profile, _work: plan)
+    if any(settings):
+        _note_settings(profile_dir, None)
+    return result
 
 
 def _read_backup_info(folder: Path) -> dict:
@@ -1192,6 +1323,7 @@ def list_backups(config: dict) -> list:
             "reason": info.get("reason", "import"),
             "source": info.get("source") or {},
             "summary": info.get("summary"),
+            "has_settings": bool(info.get("settings_files") or info.get("settings_absent")),
         })
     return out
 
@@ -1251,10 +1383,15 @@ def get_state(config: dict) -> dict:
         state["local_mtime"] = local_sessions.stat().st_mtime if local_sessions else None
     except OSError:
         state["local_mtime"] = None
-    state["in_sync"] = bool(
+    tabs_match = bool(
         manifest and local_sessions
         and same_content(local_sessions, sync_dir / "latest" / "zen-sessions.jsonlz4")
     )
+    state["settings_pending"] = bool(
+        tabs_match and state["import_settings"]
+        and _read_json(profile_dir / STATE_FILE, {}).get("settings_export") != manifest.get("exported_epoch")
+    )
+    state["in_sync"] = tabs_match and not state["settings_pending"]
     from_here = bool(manifest and manifest.get("os") == platform.system() and manifest.get("host") == platform.node())
     state["latest_from_here"] = from_here
     state["drive_newer"] = bool(
@@ -1318,6 +1455,8 @@ def run_cli(action: str):
                 print(f"  (removed {len(result['pruned'])} old export(s) from history)")
             if result["manifest"].get("settings"):
                 print("  with " + settings_text(result["manifest"]["settings"]))
+            if result["settings_error"]:
+                print(f"  (!) settings were not exported: {result['settings_error']}")
         elif action == "import":
             result = do_import(config)
             print(f"Imported {len(result['restored'])} file(s). Backup at {result['backup_dir']}")

@@ -41,7 +41,7 @@ PageScroll {
         }
         if (ph.kind === "export")
             return { tone: "success", shape: "flower", icon: Icons.check, h: "The drive is up to date",
-                     p: "It now holds the " + tabs(ph.tabs) + " from this PC. Next time you're on " + p.app.otherOs + ", open Zen Tab Sync there and click Import.",
+                     p: (ph.skipped ? "Mods and settings were not exported. " : "") + "It now holds the " + tabs(ph.tabs) + " from this PC. Next time you're on " + p.app.otherOs + ", open Zen Tab Sync there and click Import.",
                      acts: [{ id: "export", kind: "outlined", icon: Icons.upload, text: "Export again" }] }
         if (ph.kind === "import" || ph.kind === "restore-export" || ph.kind === "restore-backup")
             return { tone: "success", shape: "flower", icon: Icons.check,
@@ -76,6 +76,10 @@ PageScroll {
             return { tone: "success", shape: "flower", icon: Icons.check, h: "Zen here matches the drive",
                      p: "Both have the same " + tabs(L.tabs) + ", exported " + D.whenShort + " from " + (D.fromHere ? "this PC" : D.osLabel) + ".",
                      acts: [{ id: "export", kind: "outlined", icon: Icons.upload, text: "Export again", isDefault: true }] }
+        if (st.settings_pending)
+            return { tone: "primary", shape: "sunny", icon: Icons.download, h: "The drive has settings to import",
+                     p: "The tabs match, but this Zen doesn't have the mods and settings exported " + D.whenShort + " from " + (D.fromHere ? "this PC" : D.osLabel) + ". Import to get them, or export to replace them with what's here.",
+                     acts: [exp, imp] }
         if (st.drive_newer)
             return { tone: "primary", shape: "sunny", icon: Icons.upload, h: "Export to the shared drive",
                      p: "Heads up: " + D.osLabel + " exported " + tabs(D.tabs) + " " + D.whenShort + ", after Zen last saved here. Exporting replaces them on the drive (they stay in History). To pick up " + D.osLabel + "'s tabs, import instead.",

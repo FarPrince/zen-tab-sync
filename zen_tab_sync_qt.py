@@ -420,8 +420,12 @@ class Backend(QObject):
         if kind == "export":
             m = result["manifest"]
             side = _side(m.get("summary"))
-            self._phase = {"kind": "export", "tabs": side["tabs"] if side else 0}
-            self.toast.emit(f"Exported {files} to the shared drive.", False, "history")
+            error = result.get("settings_error")
+            self._phase = {"kind": "export", "tabs": side["tabs"] if side else 0, "skipped": bool(error)}
+            if error:
+                self.toast.emit(f"Exported {files}, but not your settings: {error}", True, "")
+            else:
+                self.toast.emit(f"Exported {files} to the shared drive.", False, "history")
         elif kind in ("import", "restore-export", "restore-backup"):
             backup = Path(result["backup_dir"]).name
             before = (self._state.get("local") or {}).get("tabs", 0)
@@ -491,9 +495,10 @@ class Backend(QObject):
     def restoreExport(self, name):
         self._start("restore-export", lambda: self.core.restore_export(self.core.load_config(), name))
 
-    @Slot(str)
-    def restoreBackup(self, name):
-        self._start("restore-backup", lambda: self.core.restore_backup(self.core.load_config(), name))
+    @Slot(str, bool)
+    def restoreBackup(self, name, with_settings):
+        self._start("restore-backup",
+                    lambda: self.core.restore_backup(self.core.load_config(), name, with_settings))
 
     @Slot()
     def undoLast(self):

@@ -35,7 +35,7 @@ import time
 import webbrowser
 from pathlib import Path
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 APP_FILES = ["zen_tab_sync.py", "zen_tab_sync_qt.py", "qml", "assets"]
 MIN_PYTHON = (3, 9)
 MIN_PYSIDE6 = (6, 9)

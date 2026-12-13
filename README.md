@@ -39,10 +39,15 @@ from `about:support`) under your OS in `zen_tab_sync_config.json`. The rest
 is **not encrypted**, and an extension may keep a token or personal data in
 its settings, so treat the sync folder as private.
 
-Only the latest export holds settings: History restores tabs only. Before an
-import, what it replaces is backed up with the tabs, so Undo reverses both;
-the newest 5 backups keep their settings. Keep Zen at the same version on
-both OSes.
+Only the latest export holds settings: History's exports restore tabs only.
+Before an import, what it replaces is backed up with the tabs, so Undo reverses
+both. Restoring a backup from History brings back the tabs alone unless you
+switch on its settings; the newest 5 backups keep them. Keep Zen at the same
+version on both OSes.
+
+If `chrome/` is a link, is under git or holds links (dotfiles), an import copies
+over it and deletes nothing, so files it added stay after an Undo. A `.git`
+folder is never copied to the drive.
 
 ## Requirements
 
