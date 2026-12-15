@@ -1,22 +1,39 @@
-# Zen Tab Sync
+<h1 align="center">Zen Tab Sync</h1>
 
-Carries your open Zen tabs, pinned folders, and workspaces between a Fedora
-and a Windows install that dual-boot the same machine, using a shared Data
-drive as the go-between. It has a Material 3 Expressive desktop window
-(PySide6 + Qt Quick), with no browser involved, so running it never reopens
-Zen (which would happen if it launched your default browser and Zen is set
-as that).
+<p align="center">
+  <b>Carry your Zen browser tabs, pinned folders and workspaces between Fedora and Windows.</b><br>
+  For dual-boot machines, using a shared drive as the go-between. Material 3 Expressive window (PySide6 + Qt Quick).
+</p>
 
-It works by copying Zen's own session-state files (`zen-sessions.jsonlz4`
-and friends) rather than reopening a list of URLs, so pinned tabs, nested
-folders, and workspace names/icons come back exactly as they were — nothing
-is reconstructed.
+<!-- TODO screenshots: docs/images/sync.png, history.png, settings.png -->
 
-It also carries your mods and settings (see below). Not synced: cookies, saved
-logins, history, and the extensions themselves. Firefox Sync can install the
-extensions and carry bookmarks, history and passwords.
+## Why it's different
 
-## Mods, settings and extension settings
+It copies Zen's own session-state files (`zen-sessions.jsonlz4` and friends) instead of reopening a list of URLs, so pinned tabs, nested folders and workspace names and icons come back exactly as they were. Nothing is reconstructed. There's no browser involved, so running it never reopens Zen.
+
+## Features
+
+- **Export and Import** with one click. Export is the default (Enter runs it), and a card compares this PC with the drive workspace by workspace.
+- **Mods and settings travel too:** Zen mods, `chrome/` customisations, shortcuts, preferences and extension settings.
+- **Undo and history.** Every import is backed up first and can be undone. The newest 20 exports are kept on the drive.
+- **Safe.** Both Export and Import refuse to run while Zen is open.
+- **Follows your desktop:** System, Light or Dark, or **KDE accent** (the Windows accent on Windows).
+- **Headless too:** `python3 zen_tab_sync.py --cli export` (or `import` / `status`).
+
+Not synced: cookies, saved logins, history and the extensions themselves. Firefox Sync can install extensions and carry bookmarks, history and passwords.
+
+## Quick start
+
+```bash
+python3 zen_tab_sync.py
+```
+
+You need Python 3.9+ and PySide6 6.9+ for the window (Fedora: `sudo dnf install python3-pyside6`; the RPM installs it for you). On Windows, `ZenTabSync.exe` checks for it on start and offers to install it. The `--cli` mode needs only Python's standard library.
+
+**Easiest setup:** put this whole folder on your shared Data drive and run it from there on whichever OS you booted. The sync data lives in `sync/` beside the script, so it travels with it, and one config file holds separate settings for Linux and Windows.
+
+<details>
+<summary><h2>Mods, settings and extension settings</h2></summary>
 
 Export writes these to `latest/settings/`, and Import on the other OS puts
 them in place. Turn it off with **Sync mods and settings** in Settings (each
@@ -48,6 +65,8 @@ version on both OSes.
 If `chrome/` is a link, is under git or holds links (dotfiles), an import copies
 over it and deletes nothing, so files it added stay after an Undo. A `.git`
 folder is never copied to the drive.
+
+</details>
 
 ## Requirements
 
@@ -99,7 +118,8 @@ On Windows, `ZenTabSync.exe` is a small launcher: it finds your Python,
 installs PySide6 if needed, and runs the app. `ZenTabSync.exe --cli status`
 works too. Build it with `packaging\windows\build.bat`.
 
-## Upgrading from 1.x
+<details>
+<summary><h2>Upgrading from 1.x</h2></summary>
 
 2.0 reads and writes the same sync folder (`latest/`, `history/`,
 `manifest.json`), the same backups folder and the same config file, so you
@@ -111,7 +131,10 @@ New manifest and config keys are extras that 1.x ignores. Two differences:
   Settings.
 - The window needs PySide6 (above); the CLI doesn't.
 
-## Can I just copy this whole folder onto the Data drive and run it from there on whichever OS?
+</details>
+
+<details>
+<summary><h2>Can I just copy this whole folder onto the Data drive and run it from there on whichever OS?</h2></summary>
 
 **Yes — and that's now the easiest setup.** A few things make that work:
 
@@ -149,7 +172,10 @@ only sync the *data*, that still works — just set the sync-folder override
 in Settings to the shared drive's path on each OS (`/mnt/Data/ZenTabSync`
 on Fedora, `D:\ZenTabSync` on Windows, or wherever you'd like).
 
-## Safety notes
+</details>
+
+<details>
+<summary><h2>Safety notes</h2></summary>
 
 - Both Export and Import refuse to run while Zen is open.
 - Import (and Restore) always backs up the profile's current state files
@@ -165,7 +191,10 @@ on Fedora, `D:\ZenTabSync` on Windows, or wherever you'd like).
   directory on your root filesystem (which would look like it worked but
   never actually reach the other OS).
 
-## A more elegant alternative (not this tool)
+</details>
+
+<details>
+<summary><h2>A more elegant alternative (not this tool)</h2></summary>
 
 Since dual-boot means only one OS runs at a time anyway, you could instead
 relocate your whole Zen *profile* onto the Data drive and point both OS
@@ -177,3 +206,5 @@ profiles do heavy SQLite I/O, and running that live off NTFS via the Linux
 native filesystem does. It's a bigger, harder-to-reverse change than this
 tool makes, so it's not what's implemented here — but worth considering
 later if the manual Export/Import click gets old.
+
+</details>
