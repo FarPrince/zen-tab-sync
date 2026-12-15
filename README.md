@@ -208,3 +208,7 @@ tool makes, so it's not what's implemented here — but worth considering
 later if the manual Export/Import click gets old.
 
 </details>
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
