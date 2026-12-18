@@ -3,7 +3,7 @@ Version:        2.1.1
 Release:        1%{?dist}
 Summary:        Sync Zen browser tabs and workspaces between Fedora and Windows
 
-License:        MIT
+License:        GPL-3.0-or-later
 URL:            https://github.com/FarPrince/zen-tab-sync
 Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
