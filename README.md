@@ -5,7 +5,17 @@
   For dual-boot machines, using a shared drive as the go-between. Material 3 Expressive window (PySide6 + Qt Quick).
 </p>
 
-<!-- TODO screenshots: docs/images/sync.png, history.png, settings.png -->
+<p align="center">
+  <img src="docs/images/sync.png" width="760" alt="The Sync page, comparing this PC's tabs with the shared drive workspace by workspace, with Export and Import buttons">
+</p>
+
+<p align="center">
+  <img src="docs/images/history.png" width="760" alt="The History page, listing past exports on the drive with their PC, tab counts and a Restore button">
+</p>
+
+<p align="center">
+  <img src="docs/images/settings.png" width="760" alt="The Settings page, with the profile and sync folders, theme and accent colour">
+</p>
 
 ## Why it's different
 
